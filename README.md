@@ -1,0 +1,51 @@
+# AutoHunt para PokeIdle (não oficial)
+
+Extensão para o [PokeIdle](https://pokeidle.io/app) que mostra a melhor hunt para o seu pokémon,
+troca de hunt sozinha quando você sobe de nível e repõe bolas, poções e revives no Market.
+
+![Painel "Onde caçar?"](publicacao/capturas/1-onde-cacar.png)
+
+## O que faz
+
+- 📊 **Onde caçar?** — para o pokémon ativo, em todas as hunts liberadas: XP/h do treinador e ouro/h
+  com todos os seus bônus, abates por hora, tempo para matar e risco (quanto do seu HP o golpe mais
+  forte do selvagem tira). Usa as fórmulas da Pokepédia e os dados oficiais de espécies e golpes do jogo.
+- 🎯 **Troca automática de hunt** — quando outra hunt rende mais (foco em XP ou em Gold), troca pelo Mapa
+  do jogo.
+- 🛒 **Auto compra** — repõe bolas, poções e revives quando o estoque fica abaixo do mínimo, sem gastar a
+  reserva de ouro. Só ouro do jogo. Vem desligada.
+
+Sem cadastro, sem servidor, sem coleta de dados e sem permissões: roda só em `pokeidle.io/app`.
+
+## Instalar
+
+- **Loja do Opera:** em revisão.
+- **Manual (Opera, Chrome, Edge, Brave):** baixe o `.zip` na página de
+  [Releases](../../releases/latest) e siga o [COMO-INSTALAR.md](COMO-INSTALAR.md).
+- **Tampermonkey:** use o [`pokeidle-auto-hunt.user.js`](pokeidle-auto-hunt.user.js).
+
+## Estrutura
+
+| Caminho | O que é |
+|---|---|
+| `pokeidle-auto-hunt.user.js` | o código (userscript; também é o `autohunt.js` da extensão) |
+| `pokeidle-autohunt-extensao/` | a extensão (Manifest V3) |
+| `publicacao/` | textos, imagens e política de privacidade das lojas |
+
+Ao mudar o código, copie `pokeidle-auto-hunt.user.js` para `pokeidle-autohunt-extensao/autohunt.js`
+e suba a versão no `manifest.json` e no cabeçalho do script.
+
+## Avisos
+
+Ferramenta **não oficial**, sem vínculo com os desenvolvedores do PokeIdle. Os Termos do jogo (seção 5)
+permitem automações que não explorem falhas, não burlem limites nem sobrecarreguem o servidor.
+Não jogue por VPN — isso é proibido pelos Termos.
+
+## Apoie
+
+☕ Gostou? Gorjeta opcional via PIX:
+https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777
+
+## Licença
+
+[MIT](LICENSE)
