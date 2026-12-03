@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.13.1
+// @version      2.14.0
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.13.1';
+    const VERSAO = '2.14.0';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -140,7 +140,7 @@
     }
 
     // ───────────── 1. Escuta da conexão do jogo (só leitura) ─────────────
-    const D = { welcome: null, estado: null, abates: [], amostras: [] };
+    const D = { welcome: null, estado: null, abates: [], amostras: [], novosPk: [] };
     // Amostras de XP/ouro do treinador (1 a cada ~15 s) para medir o ritmo real da sessão.
     function registrarAmostra() {
       const E = D.estado;
@@ -174,7 +174,10 @@
       } else {
         Object.assign(campos, resto);
         if (lista) pokemons = new Map(lista.map((k) => [k.id, k]));
-        for (const k of pkMud ?? []) pokemons.set(k.id, k);
+        for (const k of pkMud ?? []) {
+          if (!pokemons.has(k.id)) D.novosPk.push(k);
+          pokemons.set(k.id, k);
+        }
         for (const id of pkFora ?? []) pokemons.delete(id);
       }
       return { ...campos, pokemons: [...pokemons.values()] };
@@ -190,6 +193,7 @@
       if (m.t === 'welcome') {
         D.welcome = m;
         D.estado = mesclar({ ...(m.estado || {}), cheio: true });
+        D.novosPk.length = 0;
         CACHE_RANK = null;
         registrarAmostra();
         log(`dados do jogo recebidos: ${m.hunts?.length ?? 0} hunts`);
@@ -197,10 +201,17 @@
         D.estado = mesclar(m.estado);
         CACHE_RANK = null;
         registrarAmostra();
+        try {
+          registrarHist(D.estado);
+          if (D.novosPk.length) histNovos(D.novosPk.splice(0));
+        } catch (e) {
+          log('histórico falhou', e);
+        }
       } else if (m.t === 'batalha') {
         for (const ev of m.ev || []) {
           if (ev.k === 'morte' && ev.quem === 'selvagem') {
             D.abates.push({ ts: Date.now(), slug: D.estado?.huntSlug, pkId: D.estado?.activeId ?? null });
+            try { histAbate(D.estado?.huntSlug); } catch {}
             if (Date.now() - ultimaMedida > 60_000) setTimeout(() => { try { registrarMedida(); } catch (e) { log('medida falhou', e); } }, 0);
             if (D.abates.length > 3000) D.abates.splice(0, 1000);
           }
@@ -319,7 +330,7 @@
           // o primeiro import descobre se precisa do nonce; os demais seguem o mesmo caminho
           await importar(`/shared/tipo-efetividade.mjs${q}`);
           const imp = (p) => importar(`/shared/${p}.mjs${q}`);
-          const [outl, ajust, plan, golEsp, herdOrre, herdBase, megas, ef, cdm, rec, ha, prey, diaSaz, gin] = await Promise.all([
+          const [outl, ajust, plan, golEsp, herdOrre, herdBase, megas, ef, cdm, rec, ha, prey, diaSaz, gin, cap, teto] = await Promise.all([
             imp('outland'),
             imp('ajustes-especie-espelho'),
             imp('golpes-planilhas'),
@@ -334,6 +345,8 @@
             imp('prey').catch(() => null),
             imp('dia-sazonal').catch(() => null),
             imp('ginasios').catch(() => null),
+            imp('captura-degrau').catch(() => null),
+            imp('teto-captura').catch(() => null),
           ]);
           const get = (u) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);
           const base = await get('/assets/creatures.json');
@@ -361,7 +374,13 @@
           try {
             for (const m of megas?.criarEspeciesMega?.(lista) ?? []) esp.set(m.pokeId, m);
           } catch {}
-          CAT = { esp, mods: { ef, cdm, rec, ha, prey, diaSaz, gin }, versao: v };
+          // teto de captura de cada espécie (entra no fator de captura do shiny); não altera a lista
+          const tetos = new Map();
+          try {
+            const est = teto?.montarEstagiosEvolutivos?.(lista, (id) => esp.get(id));
+            if (est) for (const c of lista) if (c?.pokeId) tetos.set(c.pokeId, teto.tetoDeCaptura(c.pokeId, est));
+          } catch {}
+          CAT = { esp, mods: { ef, cdm, rec, ha, prey, diaSaz, gin, cap, outl }, tetos, versao: v };
           log(`catálogo montado: ${esp.size} espécies (jogo v${v || '?'})`);
           return CAT;
         })().catch((e) => {
@@ -430,6 +449,7 @@
         bonusPk: Number(E.bonusXp?.pk) || 1,
         bonusLoot: CAT.mods.ha?.bonusLootPct ? CAT.mods.ha.bonusLootPct(E, Date.now(), W.tiposBoost) : 0,
         prey: efeitosPrey(E),
+        shiny: infoShiny(W, E),
       };
     }
 
@@ -483,6 +503,69 @@
         if (d > melhor.d) melhor = { nome: g.name, d };
       }
       return { dps: Math.max(dps, 0.001), melhor: melhor.nome, mult: Math.max(eInv, 0) };
+    }
+
+    // ── Shiny: o brilho é sorteado a cada arremesso (1 em 24.000; ×2 com Shiny Boost), uma bola por selvagem
+    // derrubado, e o shiny que escapa vai embora. Por abate: chance shiny × chance da bola (a mesma conta da
+    // coluna "Capturar shiny" da Pokedex). Chance da bola = base × eficiência ÷ fator da espécie.
+    let CHAVES_CAP = null;
+    function chanceDeCaptura(W, s, catchRate) {
+      const c = W.captura || { base: 0.0075, piso: 0.003, teto: 0.1, raridadeDiv: 17 };
+      if (catchRate >= 255) return 1;
+      const preco = s.priceNpc > 0 ? s.priceNpc : Number(c.precoSemPreco) || 6.5e9;
+      const cap = CAT.mods.cap;
+      let fator;
+      if (cap?.fatorDeCaptura) {
+        if (!CHAVES_CAP || CHAVES_CAP.h !== W.hunts) CHAVES_CAP = { h: W.hunts, c: cap.chavesEmHunt(W.hunts) };
+        fator = cap.fatorDeCaptura({
+          tetoCaptura: CAT.tetos?.get(s.pokeId) ?? s.tetoCaptura,
+          peloDegrau: cap.capturaPeloDegrau(s.pokeId, CHAVES_CAP.c),
+          preco,
+          raridadeDiv: c.raridadeDiv ?? 17,
+          porDegrau: c.porDegrau ?? cap.FATOR_CAPTURA_DO_DEGRAU,
+        });
+      } else fator = 1 + (Math.log10(Math.max(100, preco)) - 1) ** 3 / (c.raridadeDiv ?? 17);
+      return Math.max(Number(c.piso) || 0, Math.min(Number(c.teto) || 1, c.base * (catchRate / fator) * 1.4));
+    }
+    function infoShiny(W, E) {
+      const base = Number(W.chanceShiny) || 0;
+      if (!(base > 0)) return null;
+      const boostAte = Number(E.loja?.boosts?.shiny) || 0;
+      const boost = Date.now() < boostAte ? Number((W.tiposBoost || []).find((b) => b.chave === 'shiny')?.mult) || 2 : 1;
+      // Capture Boost da Loja: dobra a chance da bola
+      const capAte = Number(E.loja?.boosts?.captura) || 0;
+      const boostCap = Date.now() < capAte ? Number((W.tiposBoost || []).find((b) => b.chave === 'captura')?.mult) || 2 : 1;
+      const a = E.automation || {};
+      const temBola = (b) => (Number(E.balls?.[b.id]) || 0) > 0;
+      const melhorDe = (l) => l.sort((x, y) => (Number(y.catchRate) || 0) - (Number(x.catchRate) || 0))[0] || null;
+      // auto-ball (VIP) ligado e com bola marcada: usa a melhor marcada; senão, a melhor da mochila (arremesso na mão)
+      const vip = Date.now() < (Number(E.loja?.vipAte) || 0) || !!E.loja?.vip;
+      const autoLigado = vip && !!(a.autoBallSemParar || a.autoBallAteCapturar || a.autoBall);
+      const marcada = melhorDe((W.catalogoBolas || []).filter((b) => (a.ballIds || []).includes(b.id) && temBola(b)));
+      const auto = autoLigado && !!marcada;
+      const bola = auto ? marcada : melhorDe((W.catalogoBolas || []).filter(temBola));
+      const looks = W.shinyLooks || {};
+      const isOut = CAT.mods.outl?.isOutlandPokeId;
+      const memo = new Map();
+      return {
+        base,
+        boost,
+        boostCap,
+        chance: base * boost,
+        bola,
+        auto,
+        tem(id) {
+          id = Number(id);
+          if (isOut?.(id)) return false;
+          const dex = id <= 1025 || looks[id] != null ? id : id % 1000;
+          return looks[dex] != null;
+        },
+        pCap(s) {
+          if (!bola) return 0;
+          if (!memo.has(s.pokeId)) memo.set(s.pokeId, Math.min(1, chanceDeCaptura(W, s, Number(bola.catchRate) || 1) * boostCap));
+          return memo.get(s.pokeId);
+        },
+      };
     }
 
     function avaliar(ctx, h) {
@@ -554,6 +637,17 @@
         xpK += rec.xpPorDerrota(h, h.nivel, s) * peso;
         ouroK += rec.ouroPorDerrotaHunt(h, h.nivel, s, ctx.bonusLoot) * peso;
       }
+      let shK = 0;
+      let shEnc = 0;
+      if (ctx.shiny) {
+        for (const se of h.especies) {
+          const s = CAT.esp.get(se.pokeId);
+          if (!s || !ctx.shiny.tem(se.pokeId)) continue;
+          const pS = ctx.shiny.chance * pesoDe(se);
+          shEnc += pS;
+          shK += pS * ctx.shiny.pCap(s);
+        }
+      }
       return {
         slug: h.slug,
         nome: h.nome,
@@ -568,6 +662,8 @@
         melhor,
         mult,
         prey: preyAqui,
+        shinyh: shK * kph,
+        shinyEnc: shEnc * kph,
       };
     }
 
@@ -594,7 +690,7 @@
       const base = { ...r, kphModelo: r.kph };
       if (!m) return base;
       const f = m.fator;
-      return { ...base, kph: r.kph * f, xph: r.xph * f, xphPk: r.xphPk * f, ouroh: r.ouroh * f, medida: m };
+      return { ...base, kph: r.kph * f, xph: r.xph * f, xphPk: r.xphPk * f, ouroh: r.ouroh * f, shinyh: (r.shinyh || 0) * f, shinyEnc: (r.shinyEnc || 0) * f, medida: m };
     }
     let ultimaMedida = 0;
     function registrarMedida() {
@@ -1113,6 +1209,93 @@
             ? 'amanhã'
             : d.toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
       return `${dia} ${hora}`;
+    }
+
+    // ───────────── 3f. Histórico (XP, ouro e abates por dia e por hunt; fica salvo 30 dias) ─────────────
+    let HIST = lerPref('historico', null) || { dias: {} };
+    if (!HIST.dias) HIST = { dias: {} };
+    let histUlt = null;
+    // ganho por minuto da sessão (gráfico de 1 h; não fica salvo)
+    const SERIE_MIN = new Map();
+    let histSalvoEm = 0;
+    const diaLocal = (ts = Date.now()) => {
+      const d = new Date(ts);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+    function histDia(ts = Date.now()) {
+      const k = diaLocal(ts);
+      let d = HIST.dias[k];
+      if (!d) {
+        d = HIST.dias[k] = { xp: 0, ouro: 0, pkxp: 0, seg: 0, abates: 0, novos: 0, shinies: 0, hunts: {} };
+        const ks = Object.keys(HIST.dias).sort();
+        for (const v of ks.slice(0, Math.max(0, ks.length - 30))) delete HIST.dias[v];
+      }
+      return d;
+    }
+    const histHunt = (d, slug) => d.hunts[slug] || (d.hunts[slug] = { xp: 0, ouro: 0, pkxp: 0, seg: 0, abates: 0 });
+    function salvarHist(forcar) {
+      if (!forcar && Date.now() - histSalvoEm < 60_000) return;
+      histSalvoEm = Date.now();
+      salvarPref('historico', HIST);
+    }
+    if (typeof addEventListener === 'function') addEventListener('pagehide', () => salvarHist(true));
+    // A cada atualização de estado: soma o que entrou desde a anterior (lacunas de mais de 2 min não contam tempo).
+    function registrarHist(E) {
+      const agora = Date.now();
+      const xp = Number(E?.xp);
+      if (!Number.isFinite(xp)) return;
+      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const cur = { ts: agora, xp, ouro: Number(E.gold) || 0, slug: E.huntSlug || null, pkId: pk?.id ?? null, pkXp: Number(pk?.xp) };
+      const u = histUlt;
+      histUlt = cur;
+      if (!u) return;
+      const dt = (agora - u.ts) / 1000;
+      if (dt <= 0 || dt > 120) return;
+      const dxp = Math.max(0, xp - u.xp);
+      const dOuro = Math.max(0, cur.ouro - u.ouro);
+      const dPk = u.pkId === cur.pkId && Number.isFinite(cur.pkXp) && Number.isFinite(u.pkXp) ? Math.max(0, cur.pkXp - u.pkXp) : 0;
+      const cacando = !!(u.slug && u.slug === cur.slug);
+      if (!dxp && !dOuro && !dPk && !cacando) return;
+      const d = histDia(agora);
+      d.xp += dxp;
+      d.ouro += dOuro;
+      d.pkxp += dPk;
+      if (dxp || dOuro) {
+        // blocos de 10 min do dia (gráfico "Hoje" e "7 dias")
+        const dd = new Date(agora);
+        const ib = dd.getHours() * 6 + Math.floor(dd.getMinutes() / 10);
+        if (!d.b) d.b = {};
+        const b = d.b[ib] || (d.b[ib] = [0, 0]);
+        b[0] += dxp;
+        b[1] += dOuro;
+        const m = Math.floor(agora / 60_000);
+        const sm = SERIE_MIN.get(m) || [0, 0];
+        sm[0] += dxp;
+        sm[1] += dOuro;
+        SERIE_MIN.set(m, sm);
+        for (const k of SERIE_MIN.keys()) if (k < m - 120) SERIE_MIN.delete(k);
+      }
+      if (cacando) {
+        d.seg += dt;
+        const h = histHunt(d, cur.slug);
+        h.xp += dxp;
+        h.ouro += dOuro;
+        h.pkxp += dPk;
+        h.seg += dt;
+      }
+      salvarHist();
+    }
+    function histAbate(slug) {
+      const d = histDia();
+      d.abates++;
+      if (slug) histHunt(d, slug).abates++;
+    }
+    // pokémon que chegaram na conta (captura, ovo, compra)
+    function histNovos(lista) {
+      const d = histDia();
+      d.novos += lista.length;
+      d.shinies += lista.filter((p) => p?.shiny).length;
+      salvarHist();
     }
 
     // ───────────── 4. Ações no jogo ─────────────
@@ -1752,6 +1935,7 @@
           ${ab('hunts', 'Hunts', 'Ranking das hunts para o pokémon ativo')}
           ${ab('time', '🔁 Meu time', 'Qual pokémon seu rende mais (e onde)')}
           ${ab('prey', '★ Prey', 'Qual espécie escolher nas cartelas e se vale roletar de novo')}
+          ${ab('hist', '📈 Histórico', 'XP, ouro e abates por dia e por hunt')}
         </div>`;
     }
     function htmlTime() {
@@ -1863,6 +2047,357 @@
         <div style="padding:6px 10px;color:${COR.dim};font-size:11px">Estrelas: chances do jogo (55% 1★ · 30% 2★ · 10% 3★ · 4,5% 4★ · 0,5% 5★). Roletar troca o valor atual por um sorteio novo, então pode piorar. A extensão não roleta nem escolhe sozinha: faça no jogo.</div>`;
     }
 
+    // ✨ Shiny/h: tempo médio para capturar um shiny
+    function fmtIntervalo(h) {
+      if (!Number.isFinite(h) || h <= 0) return '—';
+      if (h < 1) return `${Math.max(1, Math.round(h * 60))} min`;
+      if (h < 48) return `${Math.round(h)} h`;
+      if (h < 24 * 365) return `${(h / 24).toLocaleString('pt-BR', { maximumFractionDigits: h < 240 ? 1 : 0 })} dias`;
+      return 'mais de 1 ano';
+    }
+    function celShiny(r, info) {
+      if (!info || !info.bola) return '<small title="Sem pokebola: o brilho só é sorteado no arremesso">—</small>';
+      if (!(r.shinyh > 0)) return '<small title="Nenhuma espécie desta hunt tem forma shiny">—</small>';
+      const pc = r.shinyh / r.shinyEnc;
+      const dica =
+        `Arremessando ${info.bola.nome} em todo selvagem derrubado (${Math.round(r.kph)}/h): o shiny aparece em 1 a cada ${fmt(1 / (info.chance))} arremessos e a bola fecha em ${(pc * 100).toFixed(1).replace('.', ',')}% deles. ` +
+        `Média — a sorte varia muito. ${info.boostCap > 1 ? "Com o Capture Boost. " : ""}Não conta o Prey de captura.${info.auto ? '' : ' Seu auto-ball (VIP) não está lançando: só vale se você arremessar na mão.'}`;
+      return `<span title="${esc(dica)}">${info.auto ? '' : '👋 '}${fmtIntervalo(1 / r.shinyh)}</span>`;
+    }
+    function linhaShiny(info, lista) {
+      if (!info) return '';
+      const top = info.bola ? (lista || []).reduce((m, r) => (r.shinyh > (m?.shinyh || 0) ? r : m), null) : null;
+      const melhor = top ? ` · melhor p/ shiny: <span title="Hunt liberada com mais shiny por hora">${esc(top.nome)} (1 a cada ${fmtIntervalo(1 / top.shinyh)})</span>` : '';
+      const bola = info.bola ? `${esc(info.bola.nome)}${info.auto ? '' : ' (na mão)'}` : 'sem pokebola';
+      return ` · ✨ 1 em ${fmt(1 / info.chance)}${info.boost > 1 ? ' (Shiny Boost)' : ''} · ${bola}${info.boostCap > 1 ? ' ×2 (Capture Boost)' : ''}${melhor}`;
+    }
+
+    // ── 📈 Cards do Histórico: progresso de nível e gráfico de ganho ──
+    const CARD = 'margin:8px 10px;padding:10px 12px;border:1px solid #ffffff1a;border-radius:10px;background:#ffffff08';
+    function barraNivel(rot, nivel, ini, atual, fim, ritmo) {
+      if (!(fim > ini) || !Number.isFinite(atual)) return '';
+      const pct = Math.max(0, Math.min(1, (atual - ini) / (fim - ini)));
+      const falta = Math.max(0, fim - atual);
+      const eta = ritmo > 0 ? falta / ritmo : NaN;
+      const quando = Number.isFinite(eta) ? fmtQuando(eta) : '';
+      return `
+        <div style="margin-top:8px">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px">
+            <span><b>${esc(rot)}</b> <span style="color:${COR.dim}">Nv ${nivel} → ${nivel + 1}</span></span>
+            <small style="color:${COR.dim}">falta <b style="color:${COR.txt}">${fmt(falta)}</b>${Number.isFinite(eta) ? ` · ${eta * 60 < 1 ? "" : "~"}${fmtTempo(eta)}${quando ? ` (${quando})` : ''}` : ''}</small>
+          </div>
+          <div style="position:relative;height:22px;border-radius:6px;background:#00000059;overflow:hidden">
+            <div style="position:absolute;inset:0 auto 0 0;width:${(pct * 100).toFixed(2)}%;background:linear-gradient(90deg,#7e22ce,#c084fc);box-shadow:0 0 12px #a855f780"></div>
+            <div style="position:absolute;inset:0;display:flex;align-items:center;padding:0 8px;font-weight:700;text-shadow:0 1px 2px #000">${fmt(atual - ini)} <span style="font-weight:400;color:#e9d5ff;margin-left:6px">/ ${fmt(fim - ini)} · ${(pct * 100).toFixed(1).replace('.', ',')}%</span></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;color:${COR.dim};font-size:11px;margin-top:2px"><span>${fmt(ini)}</span><span>${fmt(fim)}</span></div>
+        </div>`;
+    }
+    function cardNivel() {
+      const E = D.estado;
+      if (!E) return '';
+      const L = Number(E.level) || 1;
+      const xp = Number(E.xp);
+      const prox = Number(E.xpProximo);
+      if (!Number.isFinite(xp) || !(prox > 0)) return '';
+      const escala = prox / (xpTotalDoNivel(L + 1) || prox);
+      const rit = ritmoAtual(CACHE_RANK?.lista || []);
+      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const pkBarra =
+        pk && Number(pk.xpProximo) > Number(pk.xpNivel) && (Number(pk.level) || 0) < L + 5
+          ? barraNivel(pk.nome || 'Pokémon', Number(pk.level) || 1, Number(pk.xpNivel), Number(pk.xp), Number(pk.xpProximo), rit.pkxph || CACHE_RANK?.lista?.find((r) => r.slug === slugAtual())?.xphPk || 0)
+          : '';
+      return `
+        <div style="${CARD}">
+          <b style="font-size:13px">Progresso de nível</b>
+          ${barraNivel('Treinador', L, xpTotalDoNivel(L) * escala, xp, prox, rit.xph)}
+          ${pkBarra}
+        </div>`;
+    }
+
+    // série do gráfico, em ganho por hora
+    let grafEscala = lerPref('grafEscala', 'hoje');
+    const GRAF = new Map();
+    function serieGrafico(escala, k) {
+      const agora = Date.now();
+      const ix = k === 'ouro' ? 1 : 0;
+      let pts = [];
+      if (escala === '1h') {
+        const m0 = Math.floor(agora / 60_000);
+        let cru = [];
+        for (let m = m0 - 59; m <= m0; m++) {
+          // o minuto atual ainda está pela metade: escala pelo tempo que já passou
+          const dur = m === m0 ? Math.max(15, (agora - m * 60_000) / 1000) : 60;
+          cru.push({ t: m * 60_000, v: ((SERIE_MIN.get(m)?.[ix] || 0) * 3600) / dur });
+        }
+        if (agora - m0 * 60_000 < 15_000) cru.pop();
+        // começa no primeiro minuto com dados (não puxa a média para baixo com o tempo antes da sessão)
+        const prim = cru.findIndex((p) => p.v > 0);
+        cru = prim > 0 ? cru.slice(prim) : cru;
+        // média móvel de 3 min (a cada minuto entram poucos abates)
+        pts = cru.map((p, i) => {
+          const j = cru.slice(Math.max(0, i - 2), i + 1);
+          return { t: p.t, v: j.reduce((s, x) => s + x.v, 0) / j.length };
+        });
+      } else if (escala === 'hoje') {
+        const d = HIST.dias[diaLocal()];
+        const zero = new Date();
+        zero.setHours(0, 0, 0, 0);
+        const agoraIdx = Math.floor((agora - zero.getTime()) / 600_000);
+        for (let i = 0; i <= agoraIdx; i++) pts.push({ t: zero.getTime() + i * 600_000, v: (d?.b?.[i]?.[ix] || 0) * 6 });
+      } else {
+        for (let dd = 6; dd >= 0; dd--) {
+          const ts = agora - dd * 86_400_000;
+          const d = HIST.dias[diaLocal(ts)];
+          const zero = new Date(ts);
+          zero.setHours(0, 0, 0, 0);
+          for (let h = 0; h < 24; h++) {
+            const t = zero.getTime() + h * 3_600_000;
+            if (t > agora) break;
+            let v = 0;
+            for (let i = h * 6; i < h * 6 + 6; i++) v += d?.b?.[i]?.[ix] || 0;
+            pts.push({ t, v });
+          }
+        }
+      }
+      // corta o começo vazio (mantém pelo menos um trecho para o gráfico não ficar espremido)
+      if (escala !== '1h') {
+        const prim = pts.findIndex((p) => p.v > 0);
+        if (prim > 1) pts = pts.slice(prim - 1);
+      }
+      return pts;
+    }
+    function graficoHtml(id, pts, rotT) {
+      const W = 640;
+      const H = 190;
+      const L = 58;
+      const R = 12;
+      const T = 14;
+      const B = 26;
+      const n = pts.length;
+      const vmax = Math.max(1, ...pts.map((p) => p.v));
+      const passo = 10 ** Math.floor(Math.log10(vmax));
+      const max = Math.ceil((vmax * 1.08) / passo) * passo;
+      const dx = n > 1 ? (W - L - R) / (n - 1) : 0;
+      const x = (i) => L + i * dx;
+      const y = (v) => T + (H - T - B) * (1 - v / max);
+      const linha = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`).join('');
+      const area = n ? `${linha}L${x(n - 1).toFixed(1)},${H - B}L${L},${H - B}Z` : '';
+      const ativos = pts.filter((p) => p.v > 0);
+      const media = ativos.length ? ativos.reduce((s, p) => s + p.v, 0) / ativos.length : 0;
+      const grade = [0, 0.25, 0.5, 0.75, 1]
+        .map((f) => {
+          const v = max * f;
+          return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#ffffff${f ? '12' : '30'}"/>
+            <text x="${L - 6}" y="${y(v) + 3.5}" text-anchor="end" fill="#a99bb8" font-size="10">${fmt(v)}/h</text>`;
+        })
+        .join('');
+      const marcas = n > 1 ? [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(f * (n - 1))) : [0];
+      const eixoX = [...new Set(marcas)]
+        .map((i) => `<text x="${x(i)}" y="${H - 8}" text-anchor="${i === 0 ? 'start' : i === n - 1 ? 'end' : 'middle'}" fill="#a99bb8" font-size="10">${esc(rotT(pts[i]?.t))}</text>`)
+        .join('');
+      const yMed = y(media);
+      GRAF.set(id, { pts, x, y, L, dx, W, H, rotT });
+      return `
+        <div data-graf="${id}" style="position:relative;cursor:crosshair">
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;font-family:system-ui">
+            <defs>
+              <linearGradient id="ahg-${id}" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#a855f7" stop-opacity=".55"/>
+                <stop offset="1" stop-color="#a855f7" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            ${grade}
+            <path d="${area}" fill="url(#ahg-${id})"/>
+            <path d="${linha}" fill="none" stroke="#c084fc" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+            ${media > 0 ? `<line x1="${L}" x2="${W - R}" y1="${yMed}" y2="${yMed}" stroke="#fcd34d" stroke-width="1" stroke-dasharray="5 4" opacity=".85"/>
+            <text x="${W - R}" y="${yMed - 5}" text-anchor="end" fill="#fcd34d" font-size="10">média ${fmt(media)}/h</text>` : ''}
+            ${eixoX}
+            <line data-cursor y1="${T}" y2="${H - B}" stroke="#ffffff66" visibility="hidden"/>
+            <circle data-ponto r="4.5" fill="#fff" stroke="#a855f7" stroke-width="2.5" visibility="hidden"/>
+          </svg>
+          <div data-dica style="position:absolute;pointer-events:none;display:none;transform:translate(-50%,-100%);background:#1b1124;border:1px solid #a855f7;border-radius:6px;padding:3px 8px;font-size:11px;white-space:nowrap;box-shadow:0 4px 12px #0008"></div>
+        </div>`;
+    }
+    function ligarGraficos(el) {
+      el.querySelectorAll('[data-graf]').forEach((box) => {
+        const g = GRAF.get(box.dataset.graf);
+        const svg = box.querySelector('svg');
+        if (!g || !svg || !g.pts.length) return;
+        const cur = svg.querySelector('[data-cursor]');
+        const pt = svg.querySelector('[data-ponto]');
+        const dica = box.querySelector('[data-dica]');
+        box.onmousemove = (ev) => {
+          const r = svg.getBoundingClientRect();
+          const sx = ((ev.clientX - r.left) * g.W) / r.width;
+          const i = Math.max(0, Math.min(g.pts.length - 1, g.dx ? Math.round((sx - g.L) / g.dx) : 0));
+          const p = g.pts[i];
+          const px = g.x(i);
+          const py = g.y(p.v);
+          cur.setAttribute('x1', px);
+          cur.setAttribute('x2', px);
+          cur.setAttribute('visibility', 'visible');
+          pt.setAttribute('cx', px);
+          pt.setAttribute('cy', py);
+          pt.setAttribute('visibility', 'visible');
+          dica.innerHTML = `<b>${fmt(p.v)}/h</b> <span style="color:#b9a5cc">${esc(g.rotT(p.t, true))}</span>`;
+          dica.style.left = `${(px / g.W) * r.width}px`;
+          dica.style.top = `${(py / g.H) * r.height - 8}px`;
+          dica.style.display = 'block';
+        };
+        box.onmouseleave = () => {
+          cur.setAttribute('visibility', 'hidden');
+          pt.setAttribute('visibility', 'hidden');
+          dica.style.display = 'none';
+        };
+      });
+      el.querySelectorAll('[data-graf-escala]').forEach(
+        (b) =>
+          (b.onclick = () => {
+            grafEscala = b.dataset.grafEscala;
+            salvarPref('grafEscala', grafEscala);
+            desenharStats();
+          })
+      );
+    }
+    function cardGrafico() {
+      const k = CONFIG.criterio === 'ouro' ? 'ouro' : 'xp';
+      const pts = serieGrafico(grafEscala, k);
+      const hora = (t) => new Date(t).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      const rotT =
+        grafEscala === '7d'
+          ? (t, longo) => new Date(t).toLocaleString('pt-BR', longo ? { weekday: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' } : { weekday: 'short', hour: '2-digit' })
+          : grafEscala === '1h'
+            ? (t, longo) => (longo ? hora(t) : `há ${Math.max(0, Math.round((Date.now() - t) / 60_000))} min`)
+            : (t, longo) => (longo ? `${hora(t)}–${hora(t + 600_000)}` : hora(t));
+      const soma =
+        grafEscala === '1h'
+          ? [...SERIE_MIN.entries()].filter(([m]) => m > Math.floor(Date.now() / 60_000) - 60).reduce((s, [, v]) => s + v[k === 'ouro' ? 1 : 0], 0)
+          : grafEscala === 'hoje'
+            ? HIST.dias[diaLocal()]?.[k] || 0
+            : [0, 1, 2, 3, 4, 5, 6].reduce((s, dd) => s + (HIST.dias[diaLocal(Date.now() - dd * 86_400_000)]?.[k] || 0), 0);
+      const pico = Math.max(0, ...pts.map((p) => p.v));
+      const bt = (v, rot) =>
+        `<button data-graf-escala="${v}" style="border:0;border-radius:5px;padding:2px 9px;cursor:pointer;font:600 11px system-ui;background:${grafEscala === v ? COR.on : COR.off};color:${grafEscala === v ? '#fff' : COR.txt}">${rot}</button>`;
+      const vazio = !pts.some((p) => p.v > 0);
+      return `
+        <div style="${CARD}">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <b style="font-size:13px">Ganho de ${k === 'ouro' ? 'ouro' : 'experiência'}</b>
+            <span style="flex:1"></span>${bt('1h', '1 h')}${bt('hoje', 'Hoje')}${bt('7d', '7 dias')}
+          </div>
+          <div style="color:${COR.dim};font-size:11px;margin:4px 0 2px">
+            total <b style="color:${COR.txt}">${fmt(soma)}</b> · pico <b style="color:${COR.txt}">${fmt(pico)}/h</b> · siga o foco (XP/h ou Ouro/h) no topo para trocar o gráfico
+          </div>
+          ${
+            vazio
+              ? `<div style="padding:28px 0;text-align:center;color:${COR.dim}">${grafEscala === '1h' ? 'juntando os dados desta sessão… volte em alguns minutos' : 'sem dados neste período ainda'}</div>`
+              : graficoHtml('ganho', pts, rotT)
+          }
+        </div>`;
+    }
+
+    // 📈 Histórico
+    let histDiaSel = null;
+    function htmlHistorico() {
+      const dias = Object.keys(HIST.dias).sort().reverse();
+      const topo = cardNivel() + cardGrafico();
+      if (!dias.length)
+        return topo + `<div style="padding:16px">Ainda sem histórico. A contagem começa agora: o tempo caçando, o XP, o ouro e os abates entram aqui (fica salvo neste navegador por 30 dias).</div>`;
+      const sel = histDiaSel && HIST.dias[histDiaSel] ? histDiaSel : dias[0];
+      const th = `text-align:right;padding:4px 6px;font-weight:600;color:${COR.dim}`;
+      const td = 'text-align:right;padding:4px 6px;white-space:nowrap';
+      const porH = (v, s) => (s >= 60 ? fmt(v / (s / 3600)) : '—');
+      const tempo = (s) => (s >= 60 ? fmtTempo(s / 3600) : '—');
+      const chave = CONFIG.criterio === 'ouro' ? 'ouro' : 'xp';
+      const maxV = Math.max(1, ...dias.map((k) => HIST.dias[k][chave] || 0));
+      const hoje = diaLocal();
+      const ontem = diaLocal(Date.now() - 86_400_000);
+      const rotDia = (k) => {
+        if (k === hoje) return 'hoje';
+        if (k === ontem) return 'ontem';
+        const [y, m, d] = k.split('-').map(Number);
+        return new Date(y, m - 1, d).toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
+      };
+      const linhas = dias
+        .map((k) => {
+          const d = HIST.dias[k];
+          return `<tr data-hist-dia="${k}" style="cursor:pointer;border-top:1px solid #ffffff14${k === sel ? ';background:#a855f733' : ''}">
+            <td style="padding:4px 6px;white-space:nowrap">${rotDia(k)}</td>
+            <td style="${td}">${tempo(d.seg)}</td>
+            <td style="${td}${chave === 'xp' ? ';font-weight:700' : ''}">${fmt(d.xp)}<br><small style="color:${COR.dim}">${porH(d.xp, d.seg)}/h</small></td>
+            <td style="${td}${chave === 'ouro' ? ';font-weight:700' : ''}">${fmt(d.ouro)}<br><small style="color:${COR.dim}">${porH(d.ouro, d.seg)}/h</small></td>
+            <td style="${td}">${fmt(d.pkxp)}</td>
+            <td style="${td}">${fmt(d.abates)}</td>
+            <td style="${td}">${d.novos || 0}${d.shinies ? ` <span title="shinies novos">✨${d.shinies}</span>` : ''}</td>
+            <td style="padding:4px 6px;width:18%"><div style="height:8px;border-radius:4px;background:#a855f7;width:${Math.round(((d[chave] || 0) / maxV) * 100)}%"></div></td>
+          </tr>`;
+        })
+        .join('');
+      const soma = (de, ate) => {
+        const s = { xp: 0, ouro: 0, seg: 0, dias: 0 };
+        for (let i = de; i < ate; i++) {
+          const d = HIST.dias[diaLocal(Date.now() - i * 86_400_000)];
+          if (!d) continue;
+          s.xp += d.xp;
+          s.ouro += d.ouro;
+          s.seg += d.seg;
+          s.dias++;
+        }
+        return s;
+      };
+      const s7 = soma(0, 7);
+      const s14 = soma(7, 14);
+      const comp = (a, b) =>
+        b > 0 ? ` <small style="color:${a >= b ? '#7ee08a' : '#ff8a8a'}">(${a >= b ? '+' : '−'}${Math.round(Math.abs(a / b - 1) * 100)}% vs 7 dias antes)</small>` : '';
+      const dSel = HIST.dias[sel];
+      const hs = Object.entries(dSel.hunts || {})
+        .filter(([, h]) => h.seg >= 60)
+        .sort((a, b) => b[1].seg - a[1].seg);
+      const linhasH = hs
+        .map(([slug, h]) => {
+          const nome = huntPorSlug(slug)?.nome || slug;
+          return `<tr style="border-top:1px solid #ffffff14">
+            <td style="padding:4px 6px">${esc(nome)}</td>
+            <td style="${td}">${tempo(h.seg)}</td>
+            <td style="${td}${chave === 'xp' ? ';font-weight:700' : ''}">${porH(h.xp, h.seg)}</td>
+            <td style="${td}${chave === 'ouro' ? ';font-weight:700' : ''}">${porH(h.ouro, h.seg)}</td>
+            <td style="${td}">${porH(h.pkxp, h.seg)}</td>
+            <td style="${td}">${porH(h.abates, h.seg)}</td>
+          </tr>`;
+        })
+        .join('');
+      return `${topo}
+        <div style="padding:6px 10px;border-bottom:1px solid #ffffff14;border-top:1px solid #ffffff14">
+          <b>Últimos 7 dias:</b> ${tempo(s7.seg)} caçando · XP ${fmt(s7.xp)}${comp(s7.xp, s14.xp)} · ouro ${fmt(s7.ouro)}${comp(s7.ouro, s14.ouro)}
+        </div>
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr>
+            <th style="${th};text-align:left">Dia</th><th style="${th}">Caçando</th><th style="${th}">XP</th><th style="${th}">Ouro</th>
+            <th style="${th}" title="XP que o pokémon ativo ganhou">XP poké</th><th style="${th}">Abates</th>
+            <th style="${th}" title="Pokémon que chegaram na conta (captura, ovo, compra)">Novos</th><th></th>
+          </tr></thead>
+          <tbody>${linhas}</tbody>
+        </table>
+        <div style="padding:8px 10px 4px;border-top:1px solid #ffffff1f"><b>Por hunt — ${rotDia(sel)}</b> <small style="color:${COR.dim}">(clique num dia para trocar)</small></div>
+        ${
+          linhasH
+            ? `<table style="width:100%;border-collapse:collapse">
+          <thead><tr>
+            <th style="${th};text-align:left">Hunt</th><th style="${th}">Tempo</th><th style="${th}">XP/h</th><th style="${th}">Ouro/h</th>
+            <th style="${th}">XP poké/h</th><th style="${th}">Abates/h</th>
+          </tr></thead>
+          <tbody>${linhasH}</tbody>
+        </table>`
+            : `<div style="padding:4px 10px 8px;color:${COR.dim}">nenhuma hunt com 1 min ou mais neste dia</div>`
+        }
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px">
+          Conta só enquanto o jogo está aberto com a extensão. Ouro = o que entrou (inclui vendas); gastos não descontam.
+          Fica salvo neste navegador por 30 dias.
+          <button data-hist-limpar style="margin-left:6px;border:0;border-radius:5px;padding:2px 8px;cursor:pointer;background:${COR.off};color:${COR.txt}">apagar histórico</button>
+        </div>`;
+    }
+
     function desenharStats() {
       const el = document.getElementById('autohunt-stats');
       if (!el || !statsAberto) return;
@@ -1896,6 +2431,7 @@
             <td style="${td}">${r.tKill < 1 ? '&lt;1' : r.tKill.toFixed(1).replace('.', ',')} s</td>
             <td style="${td};color:${corRisco(r.risco)}">${r.risco >= 1 ? '☠' : r.risco >= 0.5 ? '⚠' : '✓'} ${Math.round(r.risco * 100)}%</td>
             <td style="${td}${chave === 'ouroh' ? ';font-weight:700' : ''}">${fmt(r.ouroh)}</td>
+            <td style="${td}">${celShiny(r, ctx.shiny)}</td>
             <td style="${td}">${atual ? '' : `<button data-ir="${esc(r.slug)}" style="border:0;border-radius:5px;padding:2px 8px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Trocar para esta hunt agora">ir</button>`}</td>
           </tr>`;
         })
@@ -1916,11 +2452,11 @@
           <button data-fechar style="border:0;background:none;color:${COR.txt};font-size:18px;cursor:pointer;padding:0 4px" title="Fechar">×</button>
         </div>
         <div style="padding:6px 10px;color:${COR.dim};border-bottom:1px solid #ffffff14">
-          Bônus de XP ×${ctx.bonusTr.toFixed(2).replace('.', ',')} · loot +${Math.round(ctx.bonusLoot)}%${dia}${linhaPrey} · ${lista.length} hunts liberadas (nível ${nivelTreinador()})
+          Bônus de XP ×${ctx.bonusTr.toFixed(2).replace('.', ',')} · loot +${Math.round(ctx.bonusLoot)}%${dia}${linhaPrey}${linhaShiny(ctx.shiny, lista)} · ${lista.length} hunts liberadas (nível ${nivelTreinador()})
         </div>
         ${abasStatsHtml()}
         ${statsVista !== 'hunts'
-          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : htmlPrey()}</div>`
+          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : htmlHistorico()}</div>`
           : `${metasHtml(lista)}
         <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14">
           <label title="Quantas vezes tentar trocar de hunt esperando uma brecha sem combate (~3 s cada) antes de pausar o combate / desistir">
@@ -1936,7 +2472,7 @@
           <table style="width:100%;border-collapse:collapse">
             <thead><tr>
               <th style="${th}">#</th><th style="${th};text-align:left">Hunt</th><th style="${th}">XP/h</th>
-              <th style="${th}">Abates/h</th><th style="${th}">Mata em</th><th style="${th}">Risco</th><th style="${th}">Ouro/h</th><th></th>
+              <th style="${th}">Abates/h</th><th style="${th}">Mata em</th><th style="${th}">Risco</th><th style="${th}">Ouro/h</th><th style="${th}" title="Tempo médio para capturar 1 shiny nesta hunt, arremessando a melhor bola marcada no auto-ball em todo selvagem derrubado. 👋 = auto-ball desligado (conta com arremesso na mão).">✨ 1 shiny a cada</th><th></th>
             </tr></thead>
             <tbody>${linhas}</tbody>
           </table>
@@ -1961,6 +2497,20 @@
         log(`desistir do combate se travar: ${e.target.checked ? 'sim' : 'não'}`);
       };
       el.querySelectorAll('[data-foco-st]').forEach((b) => (b.onclick = () => mudarFoco(b.dataset.focoSt)));
+      el.querySelectorAll('[data-hist-dia]').forEach(
+        (tr) =>
+          (tr.onclick = () => {
+            histDiaSel = tr.dataset.histDia;
+            desenharStats();
+          })
+      );
+      ligarGraficos(el);
+      (el.querySelector('[data-hist-limpar]') || {}).onclick = () => {
+        if (!confirm('Apagar todo o histórico salvo do AutoHunt?')) return;
+        HIST = { dias: {} };
+        salvarHist(true);
+        desenharStats();
+      };
       el.querySelectorAll('[data-vista]').forEach(
         (b) =>
           (b.onclick = () => {
