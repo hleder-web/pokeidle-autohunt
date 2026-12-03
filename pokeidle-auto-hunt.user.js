@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.4.0
+// @version      2.13.1
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.4.0';
+    const VERSAO = '2.13.1';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -140,7 +140,28 @@
     }
 
     // ───────────── 1. Escuta da conexão do jogo (só leitura) ─────────────
-    const D = { welcome: null, estado: null, abates: [] };
+    const D = { welcome: null, estado: null, abates: [], amostras: [] };
+    // Amostras de XP/ouro do treinador (1 a cada ~15 s) para medir o ritmo real da sessão.
+    function registrarAmostra() {
+      const E = D.estado;
+      const xp = Number(E?.xp);
+      if (!Number.isFinite(xp)) return;
+      const agora = Date.now();
+      const ult = D.amostras.at(-1);
+      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const a = {
+        ts: agora,
+        xp,
+        ouro: Number(E.gold) || 0,
+        slug: E.huntSlug || null,
+        pkId: pk?.id ?? null,
+        pkXp: Number.isFinite(Number(pk?.xp)) ? Number(pk.xp) : null,
+        pkNivel: Number(pk?.level) || 0,
+      };
+      if (ult && agora - ult.ts < 15_000 && ult.slug === a.slug && ult.pkId === a.pkId) D.amostras[D.amostras.length - 1] = { ...a, ts: ult.ts, tsFim: agora };
+      else D.amostras.push(a);
+      while (D.amostras.length && agora - D.amostras[0].ts > 60 * 60_000) D.amostras.shift();
+    }
     let campos = null;
     let pokemons = new Map();
     // Mesma lógica de mesclagem que o jogo usa para as atualizações parciais de estado.
@@ -170,18 +191,43 @@
         D.welcome = m;
         D.estado = mesclar({ ...(m.estado || {}), cheio: true });
         CACHE_RANK = null;
+        registrarAmostra();
         log(`dados do jogo recebidos: ${m.hunts?.length ?? 0} hunts`);
       } else if (m.t === 'estado' && m.estado) {
         D.estado = mesclar(m.estado);
         CACHE_RANK = null;
+        registrarAmostra();
       } else if (m.t === 'batalha') {
         for (const ev of m.ev || []) {
           if (ev.k === 'morte' && ev.quem === 'selvagem') {
-            D.abates.push({ ts: Date.now(), slug: D.estado?.huntSlug });
+            D.abates.push({ ts: Date.now(), slug: D.estado?.huntSlug, pkId: D.estado?.activeId ?? null });
+            if (Date.now() - ultimaMedida > 60_000) setTimeout(() => { try { registrarMedida(); } catch (e) { log('medida falhou', e); } }, 0);
             if (D.abates.length > 3000) D.abates.splice(0, 1000);
           }
         }
+      } else if (m.t === 'market' && Array.isArray(m.linhas)) {
+        guardarAnuncios(m.linhas, m);
       }
+    }
+    // Anúncios de pokémon vistos no Mercado do jogo (só lê o que o jogo já mostrou; não pede nada ao servidor).
+    D.anuncios = new Map();
+    function guardarAnuncios(linhas, m = {}) {
+      const agora = Date.now();
+      let novos = 0;
+      // Página da vitrine de anúncios (usada pela varredura automática)
+      const fora = ['especies', 'leilao', 'meus', 'favoritos', 'historico', 'historicoCompras', 'historicoGlobal'];
+      if (!fora.includes(m.aba) && m.pagina != null && Number.isFinite(Number(m.pagina))) {
+        const porPagina = Number(m.porPagina) || 24;
+        D.mercadoPag = { pagina: Number(m.pagina), paginas: Math.max(1, Math.ceil((Number(m.total) || 0) / porPagina)), total: Number(m.total) || 0, em: agora };
+      }
+      for (const a of linhas) {
+        if (a?.tipo !== 'pokemon' || !a.ficha || a.ficha.leilao === true || !(Number(a.preco) > 0)) continue;
+        if (!D.anuncios.has(a.id)) novos++;
+        D.anuncios.set(a.id, { id: a.id, preco: Number(a.preco), moeda: a.moeda === 'orb' ? 'orb' : 'gold', ficha: a.ficha, vendedor: a.vendedor, visto: agora });
+      }
+      for (const [id, a] of D.anuncios) if (agora - a.visto > 60 * 60_000) D.anuncios.delete(id);
+      if (D.anuncios.size > 6000) [...D.anuncios.keys()].slice(0, D.anuncios.size - 6000).forEach((id) => D.anuncios.delete(id));
+      if (novos && typeof aoNovosAnuncios === 'function') aoNovosAnuncios();
     }
     const WS0 = window.WebSocket;
     class WSEscuta extends WS0 {
@@ -273,7 +319,7 @@
           // o primeiro import descobre se precisa do nonce; os demais seguem o mesmo caminho
           await importar(`/shared/tipo-efetividade.mjs${q}`);
           const imp = (p) => importar(`/shared/${p}.mjs${q}`);
-          const [outl, ajust, plan, golEsp, herdOrre, herdBase, megas, ef, cdm, rec, ha] = await Promise.all([
+          const [outl, ajust, plan, golEsp, herdOrre, herdBase, megas, ef, cdm, rec, ha, prey, diaSaz, gin] = await Promise.all([
             imp('outland'),
             imp('ajustes-especie-espelho'),
             imp('golpes-planilhas'),
@@ -285,6 +331,9 @@
             imp('cooldown-golpes'),
             imp('recompensa-hunt'),
             importar(`/hunt-analyser.mjs${q}`).catch(() => null),
+            imp('prey').catch(() => null),
+            imp('dia-sazonal').catch(() => null),
+            imp('ginasios').catch(() => null),
           ]);
           const get = (u) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);
           const base = await get('/assets/creatures.json');
@@ -312,7 +361,7 @@
           try {
             for (const m of megas?.criarEspeciesMega?.(lista) ?? []) esp.set(m.pokeId, m);
           } catch {}
-          CAT = { esp, mods: { ef, cdm, rec, ha }, versao: v };
+          CAT = { esp, mods: { ef, cdm, rec, ha, prey, diaSaz, gin }, versao: v };
           log(`catálogo montado: ${esp.size} espécies (jogo v${v || '?'})`);
           return CAT;
         })().catch((e) => {
@@ -331,11 +380,12 @@
     const ALEATORIO_MEDIO = 0.925;
     let CACHE_RANK = null;
 
-    function contexto() {
+    // pkFora: simula outro pokémon (ex.: um anúncio do mercado) no lugar do ativo.
+    function contexto(pkFora) {
       const W = D.welcome;
       const E = D.estado;
       if (!W || !E || !CAT) return null;
-      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const pk = pkFora || (E.pokemons || []).find((p) => p.id === E.activeId);
       if (!pk?.stats) return null;
       const espPk = CAT.esp.get(pk.speciesId);
       const { ef, cdm } = CAT.mods;
@@ -379,8 +429,35 @@
         bonusTr: Number(E.bonusXp?.tr) || 1,
         bonusPk: Number(E.bonusXp?.pk) || 1,
         bonusLoot: CAT.mods.ha?.bonusLootPct ? CAT.mods.ha.bonusLootPct(E, Date.now(), W.tiposBoost) : 0,
+        prey: efeitosPrey(E),
       };
     }
+
+    // Cartelas de Prey completas de hoje: [{ pk, bonus: 'dano'|'defesa'|'captura'|'spawn', est, valor }].
+    function efeitosPrey(E) {
+      const { prey, diaSaz } = CAT?.mods || {};
+      if (!prey?.efeitosDoPrey || !diaSaz?.chaveDoDiaSazonal || !E?.automation) return [];
+      try {
+        return prey.efeitosDoPrey(E.automation, diaSaz.chaveDoDiaSazonal(Date.now())) || [];
+      } catch {
+        return [];
+      }
+    }
+    // Efeito do Prey numa espécie: dano ×, dano recebido ×, selvagens extras por onda.
+    function preyNaEspecie(ctx, pokeId) {
+      let dano = 1;
+      let defesa = 1;
+      let spawn = 0;
+      for (const e of ctx.prey || []) {
+        if (Number(e.pk) !== Number(pokeId)) continue;
+        if (e.bonus === 'dano') dano *= 1 + e.valor / 100;
+        else if (e.bonus === 'defesa') defesa *= 1 - e.valor / 100;
+        else if (e.bonus === 'spawn') spawn += e.valor;
+      }
+      return { dano, defesa, spawn: Math.min(5, spawn) };
+    }
+    const MAX_MOBS_ONDA = 16;
+    const PAUSA_ONDA_S = 2.6;
 
     const danoBase = (nivel, power, atk, def) => ((2 * nivel / 5 + 2) * power * atk / Math.max(1, def)) / 50 + 2;
     const statSel = (base, nivel, iv) => (base + 2 * iv) * nivel / 100;
@@ -410,6 +487,18 @@
 
     function avaliar(ctx, h) {
       const tot = h.especies.reduce((s, e) => s + (e.pontos || 0), 0) || 1;
+      // Prey: spawn põe selvagens extras daquela espécie em cada onda (muda a mistura e dilui a pausa da onda).
+      const porOnda = Math.min(MAX_MOBS_ONDA, tot);
+      const efeitos = new Map(h.especies.map((se) => [se.pokeId, preyNaEspecie(ctx, se.pokeId)]));
+      const extrasOnda = [...efeitos.values()].reduce((s, e) => s + e.spawn, 0);
+      const pesoDe = (se) => (((se.pontos || 0) / tot) * porOnda + efeitos.get(se.pokeId).spawn) / (porOnda + extrasOnda);
+      const preyAqui = [];
+      for (const se of h.especies) {
+        const e = efeitos.get(se.pokeId);
+        if (e.dano > 1) preyAqui.push(`+${Math.round((e.dano - 1) * 100)}% dano`);
+        if (e.defesa < 1) preyAqui.push(`−${Math.round((1 - e.defesa) * 100)}% dano recebido`);
+        if (e.spawn) preyAqui.push(`+${e.spawn} spawn`);
+      }
       let tKill = 0;
       let risco = 0;
       let melhor = '';
@@ -419,7 +508,8 @@
         const s = CAT.esp.get(se.pokeId);
         if (!s) continue;
         conhecidas++;
-        const peso = (se.pontos || 0) / tot;
+        const peso = pesoDe(se);
+        const pr = efeitos.get(se.pokeId);
         const L = h.nivel;
         const fSel = ctx.diaTipo && !ctx.escudo && [s.type1, s.type2].includes(ctx.diaTipo) ? 2 : 1;
         let t = 0;
@@ -428,7 +518,8 @@
           const hp = Math.round(statSel(s.baseHp, L, ivHp) * fSel) * 12 * ctx.multHp;
           for (const ivD of IV_GRADE) {
             r = dpsContra(ctx, s, L, ivD, fSel);
-            t += hp / r.dps / (IV_GRADE.length * IV_GRADE.length);
+            // o 1º golpe sai na hora: o abate leva (golpes − 1) intervalos, não HP ÷ dps inteiro
+            t += Math.max(0, hp / (r.dps * pr.dano) - ctx.T_INT) / (IV_GRADE.length * IV_GRADE.length);
           }
         }
         tKill += t * peso;
@@ -443,20 +534,23 @@
             danoBase(L, g.power, a, esp ? ctx.st.spDef : ctx.st.def) *
             ([s.type1, s.type2].includes(g.type) ? 1.5 : 1) *
             ctx.efAmp(g.type, ctx.tipos[0], ctx.tipos[1]) *
-            ctx.multDano;
+            ctx.multDano *
+            pr.defesa;
           risco = Math.max(risco, d / ctx.st.hp);
         }
       }
       if (!conhecidas) return null;
-      // tempo entre um abate e o próximo (andar até o selvagem, nova onda): calibrado nos dados do jogo
-      const extra = 2.0 + 1.4 * Math.exp(-tKill / 3);
+      // tempo entre um abate e o próximo (andar até o selvagem, nova onda): calibrado em abates/h medidos no jogo
+      // (v2.11: Onix 975, Rhydon 711, Ancient Pupitar 543 abates/h com o mesmo pokémon)
+      const diluicao = extrasOnda ? PAUSA_ONDA_S / porOnda - PAUSA_ONDA_S / (porOnda + extrasOnda) : 0;
+      const extra = 2.07 + 1.6 * Math.exp(-tKill / 2.5) - diluicao;
       const kph = 3600 / (tKill + extra);
       const { rec } = CAT.mods;
       let xpK = 0;
       let ouroK = 0;
       for (const se of h.especies) {
         const s = CAT.esp.get(se.pokeId);
-        const peso = (se.pontos || 0) / tot;
+        const peso = pesoDe(se);
         xpK += rec.xpPorDerrota(h, h.nivel, s) * peso;
         ouroK += rec.ouroPorDerrotaHunt(h, h.nivel, s, ctx.bonusLoot) * peso;
       }
@@ -473,16 +567,61 @@
         risco,
         melhor,
         mult,
+        prey: preyAqui,
       };
     }
 
-    function abatesMedidos(slug) {
+    function abatesMedidos(slug, pkId = null, minAbates = 8, minSeg = 120) {
       const agora = Date.now();
-      const lista = D.abates.filter((a) => a.slug === slug && agora - a.ts < 20 * 60_000);
-      if (lista.length < 8) return null;
+      const lista = D.abates.filter((a) => a.slug === slug && (pkId == null || a.pkId === pkId) && agora - a.ts < 20 * 60_000);
+      if (lista.length < minAbates) return null;
       const span = (lista.at(-1).ts - lista[0].ts) / 1000;
-      if (span < 120) return null;
-      return ((lista.length - 1) / span) * 3600;
+      if (span < minSeg) return null;
+      return { kph: ((lista.length - 1) / span) * 3600, abates: lista.length, min: Math.round(span / 60) };
+    }
+
+    // ── Abates/h medidos por hunt (ficam salvos) ──
+    // Onde você já caçou com este pokémon, o ranking usa o ritmo real em vez da estimativa.
+    // Guarda a razão medido ÷ modelo, então continua valendo quando o pokémon sobe de nível.
+    let MEDIDAS = lerPref('medidasHunt', {}) || {};
+    const MEDIDA_VALIDADE_MS = 14 * 86_400_000;
+    function medidaDe(slug, pkId) {
+      const m = MEDIDAS[slug];
+      return m && m.pkId === pkId && Date.now() - m.em < MEDIDA_VALIDADE_MS ? m : null;
+    }
+    function aplicarMedida(r, pkId) {
+      const m = medidaDe(r.slug, pkId);
+      const base = { ...r, kphModelo: r.kph };
+      if (!m) return base;
+      const f = m.fator;
+      return { ...base, kph: r.kph * f, xph: r.xph * f, xphPk: r.xphPk * f, ouroh: r.ouroh * f, medida: m };
+    }
+    let ultimaMedida = 0;
+    function registrarMedida() {
+      ultimaMedida = Date.now();
+      const E = D.estado;
+      const slug = E?.huntSlug;
+      const pk = (E?.pokemons || []).find((p) => p.id === E.activeId);
+      if (!slug || !pk) return;
+      // precisa de pelo menos 30 abates em 5 min ou mais, na mesma hunt e com o mesmo pokémon
+      const med = abatesMedidos(slug, pk.id, 30, 300);
+      if (!med) return;
+      const r = (ranking() || []).find((x) => x.slug === slug);
+      if (!(r?.kphModelo > 0)) return;
+      MEDIDAS[slug] = {
+        pkId: pk.id,
+        pkNivel: pk.level,
+        fator: Math.max(0.5, Math.min(1.6, med.kph / r.kphModelo)),
+        kph: Math.round(med.kph),
+        abates: med.abates,
+        min: med.min,
+        em: Date.now(),
+      };
+      // mantém só as 300 medidas mais recentes
+      const chaves = Object.keys(MEDIDAS).sort((a, b) => MEDIDAS[b].em - MEDIDAS[a].em);
+      for (const k of chaves.slice(300)) delete MEDIDAS[k];
+      salvarPref('medidasHunt', MEDIDAS);
+      CACHE_RANK = null;
     }
 
     function ranking() {
@@ -493,11 +632,487 @@
       const lista = (ctx.W.hunts || [])
         .filter((h) => h.nivel <= nivelTr && h.especies?.length)
         .map((h) => avaliar(ctx, h))
-        .filter(Boolean);
+        .filter(Boolean)
+        .map((r) => aplicarMedida(r, ctx.pk.id));
       const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
       lista.sort((a, b) => b[chave] - a[chave]);
       CACHE_RANK = { em: Date.now(), criterio: CONFIG.criterio, lista, ctx };
       return lista;
+    }
+
+    // ───────────── 3c. Mercado: vale comprar? ─────────────
+    // Soma de IV → IVs por stat (mesma regra do jogo, shared/nota-pokemon.mjs → ivsDeSoma).
+    function ivsDeSoma(soma) {
+      const CH = ['hp', 'atk', 'def', 'spAtk', 'spDef', 'speed'];
+      const s = Math.max(6, Math.min(192, Math.round(Number(soma) || 6)));
+      const med = Math.floor(s / 6);
+      const ivs = Object.fromEntries(CH.map((k) => [k, med]));
+      for (let i = 0; i < s - med * 6; i++) ivs[CH[i % 6]]++;
+      return ivs;
+    }
+    // Monta um pokémon (anúncio ou o seu) com os stats pela fórmula do jogo (shared/ginasios.mjs → statsNoNivel).
+    function pkPelaFormula(f) {
+      const gin = CAT?.mods?.gin;
+      const esp = CAT?.esp.get(Number(f?.speciesId));
+      if (!gin?.statsNoNivel || !esp) return null;
+      const ivTot = Number(f.iv ?? f.ivTotal);
+      const ivs = f.ivs || (Number.isFinite(ivTot) && ivTot > 0 ? ivsDeSoma(ivTot) : null);
+      if (!ivs) return null;
+      const base = {
+        speciesId: esp.pokeId,
+        level: Math.max(1, Number(f.level) || 1),
+        quality: Number(f.quality ?? f.qualidade) || 1,
+        potencia: Number(f.potencia) || 1,
+        shiny: !!f.shiny,
+        ivs,
+        refino: f.refino ?? null,
+      };
+      let stats = null;
+      try {
+        stats = gin.statsNoNivel(base, esp, base.level);
+      } catch {}
+      if (!stats) return null;
+      return {
+        ...base,
+        id: f.id ?? 'anuncio',
+        nome: esp.name || f.nome || `#${esp.pokeId}`,
+        ivTotal: Object.values(ivs).reduce((s, v) => s + (Number(v) || 0), 0),
+        stats,
+        maxHp: Math.max(24, Math.round(stats.hp * 12)),
+        tipos: f.tipos?.length ? f.tipos : [esp.type1, esp.type2].filter(Boolean),
+      };
+    }
+    // Melhor hunt liberada para um contexto (respeita o risco máximo e o foco XP/Ouro).
+    function melhorHuntDo(ctx) {
+      const nivelTr = ctx.E.level || 1;
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      let melhor = null;
+      for (const h of ctx.W.hunts || []) {
+        if (h.nivel > nivelTr || !h.especies?.length) continue;
+        const r = avaliar(ctx, h);
+        if (!r || r.risco * 100 > CONFIG.riscoMaxPct) continue;
+        if (!melhor || r[chave] > melhor[chave]) melhor = r;
+      }
+      return melhor;
+    }
+    // O seu pokémon ativo medido com a mesma régua (fórmula) dos anúncios.
+    let CACHE_BASE = null;
+    function baseDoMercado() {
+      const E = D.estado;
+      const atual = (E?.pokemons || []).find((p) => p.id === E.activeId);
+      if (!atual || !CAT) return null;
+      const chave = `${atual.id}:${atual.level}:${E.level}:${CONFIG.criterio}`;
+      if (CACHE_BASE?.chave === chave && Date.now() - CACHE_BASE.em < 60_000) return CACHE_BASE.r;
+      const pkF = pkPelaFormula(atual);
+      const ctx = contexto(pkF || undefined);
+      const melhor = ctx ? melhorHuntDo(ctx) : null;
+      const r = melhor ? { pk: pkF || ctx.pk, nome: atual.nome || pkF?.nome, level: atual.level, melhor, formula: !!pkF } : null;
+      CACHE_BASE = { chave, em: Date.now(), r };
+      return r;
+    }
+    const CACHE_ANUNCIO = new Map();
+    function avaliarAnuncio(a, base) {
+      const E = D.estado;
+      const chave = `${a.id}:${a.preco}:${CONFIG.criterio}:${E.level}:${base.pk.id}:${base.level}`;
+      const c = CACHE_ANUNCIO.get(a.id);
+      if (c?.chave === chave) return c.r;
+      const pk = pkPelaFormula(a.ficha);
+      let r = null;
+      if (pk) {
+        const ctx = contexto(pk);
+        const melhor = ctx ? melhorHuntDo(ctx) : null;
+        if (melhor) {
+          const dXp = melhor.xph - base.melhor.xph;
+          const dOuro = melhor.ouroh - base.melhor.ouroh;
+          r = {
+            a,
+            pk,
+            melhor,
+            usavel: pk.level <= (Number(E.level) || 0) + 5,
+            dXp,
+            dOuro,
+            paga: a.moeda === 'gold' && dOuro > 0 ? a.preco / dOuro : null,
+          };
+        }
+      }
+      CACHE_ANUNCIO.set(a.id, { chave, r });
+      return r;
+    }
+
+    // ───────────── 3d. Decisão de compra: espera para juntar + os dois pokémon subindo de nível ─────────────
+    // Simula hora a hora dois cenários até o horizonte:
+    //  A) fica com o seu pokémon (ele ganha XP e fica mais forte);
+    //  B) continua com o seu até juntar o ouro, compra, e daí caça com o novo (que também sobe de nível).
+    // Ganho = ouro de B (já descontado o preço) − ouro de A. Pokémon usa a mesma curva de XP do treinador.
+    const nivelDoXpTotal = (xp, de = 1) => {
+      let L = Math.max(1, Math.floor(de));
+      while (L < 9999 && xpTotalDoNivel(L + 1) <= xp) L++;
+      return L;
+    };
+    let HUNTS_POR_SLUG = null;
+    const huntPorSlug = (slug) => {
+      const hs = D.welcome?.hunts || [];
+      if (HUNTS_POR_SLUG?.hs !== hs) HUNTS_POR_SLUG = { hs, m: new Map(hs.map((h) => [h.slug, h])) };
+      return HUNTS_POR_SLUG.m.get(slug);
+    };
+    // Melhores hunts para um contexto, no foco escolhido (é a hunt em que você vai caçar de verdade).
+    function topHuntsDo(ctx, hunts, n = 8) {
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      const nivelTr = ctx.E.level || 1;
+      const out = [];
+      for (const h of hunts || ctx.W.hunts || []) {
+        if (h.nivel > nivelTr || !h.especies?.length) continue;
+        const r = avaliar(ctx, h);
+        if (!r || r.risco * 100 > CONFIG.riscoMaxPct) continue;
+        out.push(r);
+      }
+      return out.sort((a, b) => b[chave] - a[chave]).slice(0, n);
+    }
+    function taxasNoNivel(fonte, L, hunts) {
+      const pk = pkPelaFormula({ ...fonte, level: L });
+      const ctx = pk && contexto(pk);
+      if (!ctx) return null;
+      const top = topHuntsDo(ctx, hunts);
+      return top.length ? { ouroh: top[0].ouroh, xph: top[0].xph, xphPk: top[0].xphPk, hunt: top[0].nome, top } : null;
+    }
+    // Taxas no nível atual e no nível projetado no fim do horizonte (interpolação linear no meio).
+    function curvaDe(fonte, horasJogo, cap) {
+      const L0 = Math.max(1, Math.floor(Number(fonte.level) || 1));
+      const r0 = taxasNoNivel(fonte, L0);
+      if (!r0) return null;
+      const xp0 = Math.max(xpTotalDoNivel(L0), Number(fonte.xp) || 0);
+      const LH = Math.max(L0, Math.min(Math.max(cap, L0), nivelDoXpTotal(xp0 + r0.xphPk * horasJogo, L0)));
+      let rH = r0;
+      if (LH > L0) {
+        const hs = r0.top.map((r) => huntPorSlug(r.slug)).filter(Boolean);
+        rH = taxasNoNivel(fonte, LH, hs.length ? hs : undefined) || r0;
+      }
+      return { L0, LH, r0, rH, xp0, cap: Math.max(cap, L0) };
+    }
+    function taxaEm(c, L) {
+      const t = c.LH > c.L0 ? Math.min(1, Math.max(0, (L - c.L0) / (c.LH - c.L0))) : 0;
+      const mix = (k) => c.r0[k] + (c.rH[k] - c.r0[k]) * t;
+      return { ouroh: mix('ouroh'), xph: mix('xph'), xphPk: mix('xphPk') };
+    }
+    // Configuração da decisão: horizonte, horas jogadas por dia e o ajuste pelo ritmo real medido.
+    function cfgDecisao(base) {
+      const E = D.estado;
+      const dias = Math.max(1, Math.min(60, Number(lerPref('mkHorizonte', null)) || 7));
+      const horasDia = Math.max(1, Math.min(24, Number(lerPref('mkHorasDia', null)) || 24));
+      const rt = ritmoAtual(ranking());
+      const cap = (Number(E.level) || 1) + 5;
+      // Ritmo real ÷ modelo da hunt atual: gastos com poção/bola, tempo morto, erro do modelo etc. (só quando medido).
+      const fator = (medido, modelo, min, max) => (medido > 0 && modelo > 0 ? Math.max(min, Math.min(max, medido / modelo)) : 1);
+      const c = rt.calc;
+      const k = rt.ouroMedido ? fator(rt.ouroh, c?.ouroh, 0.3, 1.5) : 1;
+      const kXp = rt.xpMedido ? fator(rt.xph, c?.xph, 0.3, 2) : 1;
+      // XP do pokémon: só dá para medir se ele não estiver travado no limite de nível
+      const kPk = rt.pkxph > 0 && rt.pkNivel < cap ? fator(rt.pkxph, c?.xphPk, 0.2, 3) : 1;
+      return {
+        dias,
+        horasDia,
+        f: horasDia / 24,
+        k,
+        kXp,
+        kPk,
+        medOuro: rt.ouroMedido && k !== 1,
+        medXp: rt.xpMedido && kXp !== 1,
+        medPk: kPk !== 1,
+        min: rt.min,
+        ouroTem: Number(E.gold) || 0,
+        cap,
+      };
+    }
+    let CACHE_CURVA_MEU = null;
+    function curvaDoMeu(base, cfg) {
+      const E = D.estado;
+      const atual = (E.pokemons || []).find((p) => p.id === E.activeId);
+      if (!atual) return null;
+      const chave = `${atual.id}:${atual.level}:${E.level}:${cfg.dias}:${cfg.horasDia}:${CONFIG.criterio}:${cfg.kPk.toFixed(2)}`;
+      if (CACHE_CURVA_MEU?.chave === chave && Date.now() - CACHE_CURVA_MEU.em < 120_000) return CACHE_CURVA_MEU.c;
+      const c = curvaDe(atual, cfg.dias * 24 * cfg.f * cfg.kPk, cfg.cap);
+      CACHE_CURVA_MEU = { chave, em: Date.now(), c };
+      return c;
+    }
+    const CACHE_DECISAO = new Map();
+    function decidirCompra(r, base, cfg) {
+      if (r.a.moeda !== 'gold') return { tipo: 'gemas' };
+      if (!r.usavel) return { tipo: 'bloqueado' };
+      const chave = `${r.a.id}:${r.a.preco}:${D.estado.level}:${base.level}:${cfg.dias}:${cfg.horasDia}:${cfg.k.toFixed(2)}:${cfg.kXp.toFixed(2)}:${cfg.kPk.toFixed(2)}:${CONFIG.criterio}:${Math.round(cfg.ouroTem / 1e5)}`;
+      const c = CACHE_DECISAO.get(r.a.id);
+      if (c?.chave === chave) return c.d;
+      const H = cfg.dias * 24;
+      const cMeu = curvaDoMeu(base, cfg);
+      const cNovo = curvaDe(r.a.ficha, H * cfg.f * cfg.kPk, cfg.cap);
+      let d = null;
+      if (cMeu && cNovo) {
+        const preco = r.a.preco;
+        let ouroA = 0;
+        let ouroB = 0;
+        let xpA = 0;
+        let xpB = 0;
+        let xpMeu = cMeu.xp0;
+        let Lmeu = cMeu.L0;
+        let xpNovo = cNovo.xp0;
+        let Lnovo = cNovo.L0;
+        let LmeuNaCompra = null;
+        let tCompra = cfg.ouroTem >= preco ? 0 : null;
+        if (tCompra === 0) {
+          ouroB = -preco;
+          LmeuNaCompra = Lmeu;
+        }
+        let tPaga = null;
+        for (let h = 1; h <= H; h++) {
+          const ta = taxaEm(cMeu, Lmeu);
+          ouroA += ta.ouroh * cfg.k * cfg.f;
+          xpA += ta.xph * cfg.kXp * cfg.f;
+          xpMeu += ta.xphPk * cfg.kPk * cfg.f;
+          Lmeu = Math.min(cMeu.cap, nivelDoXpTotal(xpMeu, Lmeu));
+          if (tCompra === null) {
+            ouroB = ouroA;
+            xpB = xpA;
+            if (cfg.ouroTem + ouroB >= preco) {
+              tCompra = h;
+              ouroB -= preco;
+              LmeuNaCompra = Lmeu;
+            }
+            continue;
+          }
+          const tb = taxaEm(cNovo, Lnovo);
+          ouroB += tb.ouroh * cfg.k * cfg.f;
+          xpB += tb.xph * cfg.kXp * cfg.f;
+          xpNovo += tb.xphPk * cfg.kPk * cfg.f;
+          Lnovo = Math.min(cNovo.cap, nivelDoXpTotal(xpNovo, Lnovo));
+          if (tPaga === null && ouroB >= ouroA) tPaga = h;
+        }
+        const ganho = ouroB - ouroA;
+        // Se não se pagou no horizonte, estima quanto mais precisa no ritmo do fim
+        let tPagaExtra = null;
+        if (tCompra !== null && tPaga === null) {
+          const dif = (taxaEm(cNovo, Lnovo).ouroh - taxaEm(cMeu, Lmeu).ouroh) * cfg.k * cfg.f;
+          if (dif > 0) tPagaExtra = H + -ganho / dif;
+        }
+        const pct = ganho / preco;
+        // Foco XP: quanto XP a mais no horizonte, em "horas de XP adiantadas" no seu ritmo sem comprar.
+        const xpPorHoraA = xpA / (H * cfg.f || 1);
+        const horasAdiantadas = xpPorHoraA > 0 ? (xpB - xpA) / xpPorHoraA : 0;
+        const pctXp = xpA > 0 ? (xpB - xpA) / xpA : 0;
+        const tipo =
+          tCompra === null
+            ? 'sem-ouro'
+            : CONFIG.criterio !== 'ouro'
+              ? pctXp >= 0.1 ? 'boa' : pctXp >= 0.03 ? 'marginal' : 'nao'
+              : tPaga !== null && pct >= 0.1 ? 'boa' : tPaga !== null ? 'marginal' : tPagaExtra != null && tPagaExtra <= H * 3 ? 'longe' : 'nao';
+        d = {
+          tipo,
+          ganho,
+          ganhoXp: xpB - xpA,
+          pctXp,
+          horasAdiantadas,
+          tCompra,
+          tPaga,
+          tPagaExtra,
+          meu: { de: cMeu.L0, naCompra: LmeuNaCompra, fim: Lmeu },
+          novo: { de: cNovo.L0, fim: tCompra === null ? cNovo.L0 : Lnovo },
+          huntNovo: cNovo.r0.hunt,
+        };
+      }
+      CACHE_DECISAO.set(r.a.id, { chave, d });
+      return d;
+    }
+
+    // ───────────── 3e. Meu time e conselheiro de Prey ─────────────
+    // Melhor hunt de um contexto num conjunto de hunts (com as medidas salvas, no foco escolhido).
+    function melhorEm(ctx, hunts) {
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      const nivelTr = ctx.E.level || 1;
+      let m = null;
+      for (const h of hunts) {
+        if (h.nivel > nivelTr || !h.especies?.length) continue;
+        const r0 = avaliar(ctx, h);
+        if (!r0 || r0.risco * 100 > CONFIG.riscoMaxPct) continue;
+        const r = aplicarMedida(r0, ctx.pk.id);
+        if (!m || r[chave] > m[chave]) m = r;
+      }
+      return m;
+    }
+    const forcaPk = (pk) =>
+      (Number(pk.level) || 1) * (1 + ([0, 0.05, 0.1, 0.25, 1][(Math.round(pk.potencia) || 1) - 1] ?? 0)) * (pk.shiny ? 3 : 1) * (Number(pk.quality) || 1) ** 0.8;
+
+    // 🔁 Meu time: simula cada pokémon seu (os 40 mais fortes que você pode usar) em todas as hunts.
+    const CACHE_TIME = new Map();
+    function avaliarTime() {
+      const E = D.estado;
+      const W = D.welcome;
+      if (!E || !W || !CAT) return null;
+      const nivelTr = Number(E.level) || 1;
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      const assinatura = `${chave}:${nivelTr}:${CAT.mods.diaSaz?.chaveDoDiaSazonal?.(Date.now()) || ''}:${efeitosPrey(E).map((e) => e.pk + e.bonus + e.est).join(',')}`;
+      const usaveis = (E.pokemons || []).filter((p) => p?.stats && (p.starter || (Number(p.level) || 0) <= nivelTr + 5));
+      const escolhidos = usaveis.sort((a, b) => forcaPk(b) - forcaPk(a)).slice(0, 40);
+      const ativo = usaveis.find((p) => p.id === E.activeId);
+      if (ativo && !escolhidos.includes(ativo)) escolhidos.push(ativo);
+      const hAtual = huntPorSlug(slugAtual());
+      const out = [];
+      for (const pk of escolhidos) {
+        const k = `${pk.id}:${pk.level}:${assinatura}:${hAtual?.slug || ''}`;
+        let c = CACHE_TIME.get(pk.id);
+        if (!c || c.k !== k || Date.now() - c.em > 300_000) {
+          const ctx = contexto(pk);
+          const melhor = ctx ? melhorEm(ctx, W.hunts || []) : null;
+          const aqui = ctx && hAtual ? melhorEm(ctx, [hAtual]) : null;
+          c = { k, em: Date.now(), r: melhor ? { pk, melhor, aqui } : null };
+          CACHE_TIME.set(pk.id, c);
+        }
+        if (c.r) out.push(c.r);
+      }
+      out.sort((a, b) => b.melhor[chave] - a.melhor[chave]);
+      return { lista: out, chave, ativoId: E.activeId, hAtual, total: usaveis.length };
+    }
+
+    // ★ Conselheiro de Prey: qual das 9 espécies escolher e se vale roletar de novo (pelo resto do dia).
+    function analisarPrey() {
+      const E = D.estado;
+      const W = D.welcome;
+      const P = CAT?.mods?.prey;
+      const diaSaz = CAT?.mods?.diaSaz;
+      if (!E || !W || !P?.preyDoMomento || !diaSaz?.fimDoDiaSazonal) return null;
+      const ctx0 = contexto();
+      if (!ctx0) return null;
+      const agora = Date.now();
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      const hoje = P.preyDoMomento(E.automation, agora);
+      const liberadas = P.cartelasLiberadas(E.automation);
+      const fim = diaSaz.fimDoDiaSazonal(agora);
+      const horasRest = Math.max(0, (fim - agora) / 3_600_000);
+      const hunts = W.hunts || [];
+      const comEspecie = (id) => hunts.filter((h) => h.especies?.some((e) => Number(e.pokeId) === Number(id)));
+      const efeitosAtuais = ctx0.prey || [];
+      const cartelas = hoje.cartelas.slice(0, P.PREY_CARTELAS ?? 2).map((c, i) => {
+        if (i >= liberadas) return { i, travada: true };
+        if (!c?.lista?.length || !c.bonus) return { i, vazia: true };
+        // referência: o melhor sem esta cartela
+        const base = efeitosAtuais.filter((e) => e.cartela !== i);
+        const B0 = melhorEm({ ...ctx0, prey: base }, hunts);
+        const v0 = B0?.[chave] || 0;
+        const memo = new Map();
+        // ganho por hora (no foco) de ter esta cartela com (espécie, bônus, estrelas)
+        const ganhoDe = (pk, bonus, est) => {
+          const k = `${pk}:${bonus}:${est}`;
+          if (memo.has(k)) return memo.get(k);
+          const ef = [...base, { cartela: i, pk, bonus, est, valor: P.valorDoPrey(bonus, est) }];
+          const m = bonus === 'captura' ? null : melhorEm({ ...ctx0, prey: ef }, comEspecie(pk));
+          const res = m && m[chave] > v0 ? { g: m[chave] - v0, hunt: m.nome } : { g: 0, hunt: null };
+          memo.set(k, res);
+          return res;
+        };
+        const candidatos = c.pk != null ? [c.pk] : c.lista;
+        const melhorDe = (bonus, est) => Math.max(0, ...candidatos.map((pk) => ganhoDe(pk, bonus, est).g));
+        const opcoes = c.lista
+          .map((pk) => ({ pk, nome: CAT.esp.get(Number(pk))?.name || `#${pk}`, ...ganhoDe(pk, c.bonus, c.est), escolhida: c.pk === pk }))
+          .sort((a, b) => b.g - a.g);
+        const gAtual = melhorDe(c.bonus, c.est);
+        const chances = (P.PREY_CHANCE_ESTRELAS_MIL || [550, 300, 100, 45, 5]).map((x) => x / 1000);
+        const evEstrelas = chances.reduce((s, p, k) => s + p * melhorDe(c.bonus, k + 1), 0);
+        const bonusTodos = P.PREY_BONUS || ['dano', 'defesa', 'captura', 'spawn'];
+        const evBonus = bonusTodos.reduce((s, b) => s + melhorDe(b, c.est), 0) / bonusTodos.length;
+        const n = c.n || [0, 0, 0];
+        const roleta = (nome, idx, ev) => {
+          const custo = P.custoDaRoletada(n[idx]);
+          const ganhoTotal = (ev - gAtual) * horasRest;
+          return { nome, custo, ev, delta: ev - gAtual, ganhoTotal, vale: chave === 'ouroh' ? ganhoTotal > custo : ev > gAtual };
+        };
+        return {
+          i,
+          bonus: c.bonus,
+          est: c.est,
+          pk: c.pk,
+          v0,
+          huntBase: B0?.nome,
+          // espécies da sua melhor hunt: são as que mais renderiam se aparecessem na roleta
+          alvos: (huntPorSlug(B0?.slug)?.especies || []).map((e) => CAT.esp.get(Number(e.pokeId))?.name).filter(Boolean),
+          opcoes,
+          gAtual,
+          roletas: [
+            roleta('estrelas', 2, evEstrelas),
+            roleta('bônus', 1, evBonus),
+            { nome: 'pokémon', custo: P.custoDaRoletada(n[0]), imprevisivel: true },
+          ],
+        };
+      });
+      return { cartelas, chave, horasRest, fim, cartela2Diamantes: P.PREY_CARTELA2_DIAMANTES };
+    }
+
+    // ───────────── 3b. Metas: quanto tempo até tal nível / tal ouro ─────────────
+    // XP total para chegar ao nível L (mesma curva do jogo, shared/boost-atrasados.mjs).
+    const xpTotalDoNivel = (L) => (L <= 1 ? 0 : Math.round((50 / 3) * (L ** 3 - 6 * L ** 2 + 17 * L - 12)));
+    // XP que falta até o nível alvo; ancorado no xpProximo do jogo caso a curva mude.
+    function xpFaltaAte(alvo) {
+      const E = D.estado;
+      const nivel = Number(E?.level) || 0;
+      const xp = Number(E?.xp);
+      if (!nivel || !Number.isFinite(xp) || alvo <= nivel) return 0;
+      const prox = Number(E.xpProximo);
+      if (alvo === nivel + 1 && prox > 0) return Math.max(0, prox - xp);
+      const ref = xpTotalDoNivel(nivel + 1);
+      const escala = prox > 0 && ref > 0 ? prox / ref : 1;
+      return Math.max(0, xpTotalDoNivel(alvo) * escala - xp);
+    }
+    // Ritmo medido desde que entrou na hunt atual (precisa de 5 min ou mais de amostras).
+    function ritmoMedido() {
+      const am = D.amostras;
+      if (am.length < 2) return null;
+      const slug = am.at(-1).slug;
+      let i = am.length - 1;
+      const pkId = am.at(-1).pkId;
+      while (i > 0 && am[i - 1].slug === slug && am[i - 1].pkId === pkId) i--;
+      const a = am[i];
+      const b = am.at(-1);
+      const horas = ((b.tsFim || b.ts) - a.ts) / 3_600_000;
+      if (horas < 5 / 60) return null;
+      const pkxph = a.pkXp != null && b.pkXp != null && b.pkXp >= a.pkXp ? (b.pkXp - a.pkXp) / horas : null;
+      return { xph: Math.max(0, (b.xp - a.xp) / horas), ouroh: (b.ouro - a.ouro) / horas, pkxph, pkNivel: b.pkNivel, min: Math.round(horas * 60) };
+    }
+    // Ritmo usado na previsão: o medido, se houver; senão o calculado para a hunt atual.
+    function ritmoAtual(lista) {
+      const med = ritmoMedido();
+      const calc = lista?.find((r) => r.slug === slugAtual()) || null;
+      const xpMedido = !!(med && med.xph > 0);
+      const ouroMedido = !!(med && med.ouroh > 0);
+      return {
+        xph: xpMedido ? med.xph : calc?.xph || 0,
+        ouroh: ouroMedido ? med.ouroh : calc?.ouroh || 0,
+        xpMedido,
+        ouroMedido,
+        pkxph: med?.pkxph ?? null,
+        pkNivel: med?.pkNivel || 0,
+        calc,
+        min: med?.min || 0,
+      };
+    }
+    function fmtTempo(h) {
+      if (!Number.isFinite(h) || h < 0) return '—';
+      const min = Math.round(h * 60);
+      if (min < 1) return 'menos de 1 min';
+      if (min < 60) return `${min} min`;
+      if (min < 48 * 60) return `${Math.floor(min / 60)}h${min % 60 ? ' ' + String(min % 60).padStart(2, '0') + 'min' : ''}`;
+      const d = Math.floor(min / 1440);
+      const hr = Math.round((min % 1440) / 60);
+      return `${d} dia${d > 1 ? 's' : ''}${hr ? ' ' + hr + 'h' : ''}`;
+    }
+    function fmtQuando(h) {
+      if (!Number.isFinite(h) || h <= 0 || h > 24 * 14) return '';
+      const d = new Date(Date.now() + h * 3_600_000);
+      const hoje = new Date();
+      const amanha = new Date(hoje.getTime() + 86_400_000);
+      const hora = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      const dia =
+        d.toDateString() === hoje.toDateString()
+          ? 'hoje'
+          : d.toDateString() === amanha.toDateString()
+            ? 'amanhã'
+            : d.toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
+      return `${dia} ${hora}`;
     }
 
     // ───────────── 4. Ações no jogo ─────────────
@@ -911,6 +1526,7 @@
       log(`foco alterado para ${f}`);
       atualizarBarra('foco alterado, checando…');
       desenharStats();
+      desenharMercado();
       checar('mudou o foco');
     }
 
@@ -944,12 +1560,14 @@
         `<button data-foco="ouro" style="${bt}" title="Focar em ouro por hora">Gold</button>` +
         `<button data-stats style="${bt};background:${COR.off};color:${COR.txt}" title="Onde caçar? — estatísticas de todas as hunts">📊</button>` +
         `<button data-compras style="${bt};background:${COR.off};color:${COR.txt}" title="Auto compra de bolas, poções e revives">🛒</button>` +
+        `<button data-mercado style="${bt};background:${COR.off};color:${COR.txt}" title="Vale comprar? — pokémon do Mercado melhores que o seu e em quanto tempo se pagam">💰</button>` +
         `<button data-pausa style="${bt};background:${COR.off};color:${COR.txt}"></button>` +
         '<span data-status style="font-weight:400;opacity:.8;max-width:170px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></span>';
       statusEl = p.querySelector('[data-status]');
       p.querySelectorAll('[data-foco]').forEach((b) => b.addEventListener('click', () => mudarFoco(b.dataset.foco)));
       p.querySelector('[data-stats]').addEventListener('click', () => alternarStats());
       p.querySelector('[data-compras]').addEventListener('click', () => alternarCompras());
+      p.querySelector('[data-mercado]').addEventListener('click', () => alternarMercado());
       p.querySelector('[data-pausa]').addEventListener('click', () => {
         CONFIG.pausado = !CONFIG.pausado;
         salvarPref('pausado', CONFIG.pausado);
@@ -1025,7 +1643,8 @@
         modoDrop = modo;
         drop.innerHTML = `<div id="autohunt-${modo}" style="display:flex;flex-direction:column;min-height:0;flex:1"></div>`;
       }
-      drop.style.width = modo === 'stats' ? 'min(780px, calc(100vw - 16px))' : 'min(560px, calc(100vw - 16px))';
+      drop.style.width =
+        modo === 'stats' ? 'min(780px, calc(100vw - 16px))' : modo === 'mercado' ? 'min(880px, calc(100vw - 16px))' : 'min(560px, calc(100vw - 16px))';
       drop.style.display = 'flex';
       marcarBotoesDrop();
       posicionar();
@@ -1036,6 +1655,7 @@
       modoDrop = null;
       statsAberto = false;
       comprasAberto = false;
+      mercadoAberto = false;
       const drop = $('#autohunt-drop');
       if (drop) {
         drop.style.display = 'none';
@@ -1050,7 +1670,7 @@
     function marcarBotoesDrop() {
       const raiz = raizEl();
       if (!raiz) return;
-      for (const [sel, modo] of [['[data-stats]', 'stats'], ['[data-compras]', 'compras']]) {
+      for (const [sel, modo] of [['[data-stats]', 'stats'], ['[data-compras]', 'compras'], ['[data-mercado]', 'mercado']]) {
         const b = $(sel, raiz);
         if (b) b.style.background = modoDrop === modo ? COR.on : COR.off;
       }
@@ -1058,6 +1678,7 @@
 
     // Painel "Onde caçar?" com as estatísticas calculadas
     let statsAberto = false;
+    let mercadoAberto = false;
     let statsMostrar = 25;
     let statsTimer = null;
 
@@ -1068,6 +1689,7 @@
       if (!el) return;
       statsAberto = true;
       comprasAberto = false;
+      mercadoAberto = false;
       el.innerHTML = `<div style="padding:16px;opacity:.8">carregando dados do jogo…</div>`;
       try {
         await garantirDados();
@@ -1082,6 +1704,163 @@
         const painel = document.getElementById('autohunt-stats');
         if (statsAberto && !painel?.contains(document.activeElement)) desenharStats(); // não atrapalha quem está digitando
       }, 30_000);
+    }
+
+    // Bloco ⏱ Metas do painel 📊: próximo nível, nível alvo e ouro alvo.
+    function metasHtml(lista) {
+      const E = D.estado || {};
+      const nivel = Number(E.level) || 0;
+      const r = ritmoAtual(lista);
+      const inp = `padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt};text-align:right`;
+      const tempo = (falta, porH) => {
+        if (falta <= 0) return '<span style="color:#7ee08a">✓ já chegou</span>';
+        if (!(porH > 0)) return `<span style="color:${COR.dim}">sem ritmo ainda</span>`;
+        const h = falta / porH;
+        const q = fmtQuando(h);
+        return `<b>~${fmtTempo(h)}</b>${q ? ` <small style="color:${COR.dim}">(${q})</small>` : ''}`;
+      };
+      const metaNivel = Number(lerPref('metaNivel', null)) || 0;
+      const metaOuro = Number(lerPref('metaOuro', null)) || 0;
+      const faltaProx = xpFaltaAte(nivel + 1);
+      const faltaNivel = metaNivel > nivel ? xpFaltaAte(metaNivel) : 0;
+      const faltaOuro = Math.max(0, metaOuro - (Number(E.gold) || 0));
+      const fonteXp = r.xpMedido ? `medido nos últimos ${r.min} min` : 'calculado para a hunt atual';
+      const fonteOuro = r.ouroMedido ? `medido nos últimos ${r.min} min, já descontando compras` : 'calculado para a hunt atual';
+      return `
+        <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;border-bottom:1px solid #ffffff14">
+          <b title="Previsão no ritmo atual. Subindo de nível você libera hunts melhores, então na prática tende a ser um pouco mais rápido.">⏱ Metas</b>
+          <span title="XP/h ${fonteXp}: ${fmt(r.xph)}">Nv ${nivel + 1}: falta ${fmt(faltaProx)} xp · ${tempo(faltaProx, r.xph)}</span>
+          <label title="XP/h ${fonteXp}: ${fmt(r.xph)}">Nível
+            <input data-meta-nivel type="number" min="${nivel + 1}" max="999" step="1" placeholder="${nivel + 5}" value="${metaNivel || ''}" style="width:52px;${inp}">
+            ${metaNivel ? (metaNivel > nivel ? `falta ${fmt(faltaNivel)} xp · ${tempo(faltaNivel, r.xph)}` : tempo(0, 1)) : ''}
+          </label>
+          <label title="Ouro/h ${fonteOuro}: ${fmt(r.ouroh)}. Aceita 500 mil, 2,5 mi, 1 bi…">Ouro
+            <input data-meta-ouro type="text" placeholder="ex.: 10 mi" value="${metaOuro ? esc(fmt(metaOuro)) : ''}" style="width:72px;${inp}">
+            ${metaOuro ? `falta ${fmt(faltaOuro)} · ${tempo(faltaOuro, r.ouroh)}` : ''}
+          </label>
+          <small style="color:${COR.dim}">ritmo: ${fmt(r.xph)} xp/h · ${fmt(r.ouroh)} ouro/h ${r.xpMedido ? '● medido' : '(calculado)'}</small>
+        </div>`;
+    }
+
+    // Abas do 📊: Hunts | 🔁 Meu time | ★ Prey
+    let statsVista = 'hunts';
+    function abasStatsHtml() {
+      const ab = (v, rot, dica) =>
+        `<button data-vista="${v}" title="${esc(dica)}" style="border:0;border-radius:5px;padding:3px 10px;cursor:pointer;font:600 12px system-ui;background:${statsVista === v ? COR.on : COR.off};color:${statsVista === v ? '#fff' : COR.txt}">${rot}</button>`;
+      return `
+        <div style="padding:6px 10px;display:flex;gap:6px;border-bottom:1px solid #ffffff14">
+          ${ab('hunts', 'Hunts', 'Ranking das hunts para o pokémon ativo')}
+          ${ab('time', '🔁 Meu time', 'Qual pokémon seu rende mais (e onde)')}
+          ${ab('prey', '★ Prey', 'Qual espécie escolher nas cartelas e se vale roletar de novo')}
+        </div>`;
+    }
+    function htmlTime() {
+      const t = avaliarTime();
+      if (!t) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      const { lista, chave, ativoId, hAtual } = t;
+      const ativo = lista.find((r) => r.pk.id === ativoId);
+      const th = `text-align:right;padding:4px 6px;font-weight:600;color:${COR.dim}`;
+      const td = 'text-align:right;padding:4px 6px;white-space:nowrap';
+      const delta = (v) => (v > 0 ? `<small style="color:#7ee08a">+${fmt(v)}</small>` : v < 0 ? `<small style="color:#ff8a8a">−${fmt(-v)}</small>` : '<small>=</small>');
+      const linhas = lista
+        .slice(0, 25)
+        .map((r, i) => {
+          const pk = r.pk;
+          const eh = pk.id === ativoId;
+          const nome = pk.nome || CAT.esp.get(pk.speciesId)?.name || `#${pk.speciesId}`;
+          const q = String(Math.round((Number(pk.quality) || 1) * 100) / 100).replace('.', ',');
+          const dif = ativo ? r.melhor[chave] - ativo.melhor[chave] : 0;
+          return `<tr style="${eh ? 'background:#a855f733;' : ''}border-top:1px solid #ffffff14">
+            <td style="${td};color:${COR.dim}">${i + 1}</td>
+            <td style="padding:4px 6px"><b>${pk.shiny ? '✨ ' : ''}${esc(nome)}</b>${eh ? ' <span style="color:#d8b4fe">◀ ativo</span>' : ''}<br><small style="color:${COR.dim}">Nv ${pk.level}${Number(pk.potencia) > 1 ? ' · P' + pk.potencia : ''} · Q ${q}${(pk.tipos || []).length ? ' · ' + esc(pk.tipos.join('/')) : ''}</small></td>
+            <td style="padding:4px 6px"><small>${esc(r.melhor.nome)}${r.melhor.medida ? ' ●' : ''}</small><br><small style="color:${COR.dim}">Nv ${r.melhor.nivel} · risco ${Math.round(r.melhor.risco * 100)}%</small></td>
+            <td style="${td}${chave === 'xph' ? ';font-weight:700' : ''}">${fmt(r.melhor.xph)}</td>
+            <td style="${td}${chave === 'ouroh' ? ';font-weight:700' : ''}">${fmt(r.melhor.ouroh)}</td>
+            <td style="${td}">${eh ? '' : delta(dif)}</td>
+            <td style="${td}">${r.aqui ? fmt(r.aqui[chave]) : '<small>—</small>'}</td>
+          </tr>`;
+        })
+        .join('');
+      const melhorOutro = lista.find((r) => r.pk.id !== ativoId);
+      const dica =
+        ativo && melhorOutro && melhorOutro.melhor[chave] > ativo.melhor[chave] * 1.03
+          ? `💡 <b>${esc(melhorOutro.pk.nome || CAT.esp.get(melhorOutro.pk.speciesId)?.name)}</b> rende ${Math.round((melhorOutro.melhor[chave] / ativo.melhor[chave] - 1) * 100)}% mais (${esc(melhorOutro.melhor.nome)}). Para trocar, mude o pokémon ativo no próprio jogo.`
+          : '✓ O seu pokémon ativo já é o que mais rende no foco escolhido.';
+      return `
+        <div style="padding:6px 10px;color:${COR.dim};border-bottom:1px solid #ffffff14">${dica}</div>
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr>
+            <th style="${th}">#</th><th style="${th};text-align:left">Pokémon</th><th style="${th};text-align:left">Melhor hunt</th>
+            <th style="${th}">XP/h</th><th style="${th}">Ouro/h</th><th style="${th}">vs ativo</th>
+            <th style="${th}" title="O que ele faria na hunt em que você está agora">Na ${esc(hAtual?.nome || 'hunt atual')}</th>
+          </tr></thead>
+          <tbody>${linhas}</tbody>
+        </table>
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px">Simula os ${Math.min(40, t.total)} pokémon mais fortes que você pode usar (até o seu nível + 5), com o dia sazonal, o Prey e as medidas ● de cada um.</div>`;
+    }
+    function htmlPrey() {
+      const a = analisarPrey();
+      if (!a) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      const { chave, horasRest } = a;
+      const un = chave === 'ouroh' ? 'ouro/h' : 'xp/h';
+      const rotBonus = { dano: 'Dano', defesa: 'Defesa', captura: 'Captura', spawn: 'Spawn' };
+      const cards = a.cartelas
+        .map((c) => {
+          const tit = `<b>Cartela ${c.i + 1}</b>`;
+          if (c.travada) return `<div style="padding:8px 10px;border-bottom:1px solid #ffffff14">${tit} · 🔒 bloqueada (libera por ${a.cartela2Diamantes ?? 100} 💎 no jogo)</div>`;
+          if (c.vazia) return `<div style="padding:8px 10px;border-bottom:1px solid #ffffff14">${tit} · ainda não roletada hoje: faça a roletada <b>grátis</b> no jogo (Bolsa → Prey) e volte aqui.</div>`;
+          const top = c.opcoes[0];
+          const ops = c.opcoes
+            .map(
+              (o) =>
+                `<tr style="border-top:1px solid #ffffff10${o.escolhida ? ';background:#a855f733' : ''}"><td style="padding:2px 6px">${esc(o.nome)}${o.escolhida ? ' <span style="color:#d8b4fe">◀ escolhida</span>' : c.pk == null && o === top && o.g > 0 ? ' <span style="color:#7ee08a">◀ escolha esta</span>' : ''}</td><td style="padding:2px 6px;color:${COR.dim}"><small>${o.hunt ? esc(o.hunt) : 'não muda a sua melhor hunt'}</small></td><td style="padding:2px 6px;text-align:right">${o.g > 0 ? `<span style="color:#7ee08a">+${fmt(o.g)}</span>` : '<small>—</small>'}</td></tr>`
+            )
+            .join('');
+          const rol = c.roletas
+            .map((r) => {
+              if (r.imprevisivel) return `<li>Roletar <b>pokémon</b> (${fmt(r.custo)} de ouro): sorteia 9 espécies novas — não dá para prever.</li>`;
+              // |delta| minúsculo = nenhuma opção desta roletada mexe na sua melhor hunt
+              const nada = Math.abs(r.delta) < 1 && r.ev < 1;
+              const porque = nada ? ' (nenhum resultado muda a sua melhor hunt)' : r.delta < 0 ? ' (na média piora: o atual já está acima da média)' : '';
+              const veredito =
+                chave === 'ouroh'
+                  ? r.vale
+                    ? `<b style="color:#7ee08a">✅ vale</b> (ganho esperado ${fmt(r.ganhoTotal)} &gt; custo)`
+                    : `<b style="color:#ff8a8a">❌ não vale</b>${porque || ` (ganho esperado ${fmt(Math.max(0, r.ganhoTotal))} &lt; custo)`}`
+                  : r.delta > 0
+                    ? `esperado <b>+${fmt(r.delta)} ${un}</b> = +${fmt(r.ganhoTotal)} xp até o fim do dia, por ${fmt(r.custo)} de ouro`
+                    : `<b style="color:#ff8a8a">❌ não vale</b>${porque}`;
+              return `<li>Roletar <b>${r.nome}</b> (${fmt(r.custo)} de ouro): ${veredito}</li>`;
+            })
+            .join('');
+          return `
+            <div style="padding:8px 10px;border-bottom:1px solid #ffffff14">
+              ${tit} · ${rotBonus[c.bonus] || c.bonus} ${'★'.repeat(c.est)} ·
+              ${c.pk != null ? `agora rende <b style="color:#7ee08a">+${fmt(c.gAtual)} ${un}</b>` : '<b style="color:#fcd34d">escolha a espécie no jogo</b>'}
+              ${c.bonus === 'captura' ? `<br><small style="color:${COR.dim}">Captura não muda XP nem ouro (só ajuda a capturar).</small>` : ''}${c.bonus === 'spawn' ? `<br><small style="color:${COR.dim}">Spawn: no modelo o ganho é pequeno (mais selvagens por onda só diluem a pausa entre ondas). Confira com o ● medido depois de uns minutos na hunt.</small>` : ''}
+              <table style="width:100%;border-collapse:collapse;margin:6px 0">${ops}</table>
+              ${!(top?.g > 0) && c.bonus !== 'captura'
+                ? `<div style="color:#fcd34d;margin-bottom:4px">${
+                    c.bonus === 'spawn'
+                      ? `Com Spawn, nenhuma opção muda o seu ganho de forma visível no modelo (nem as espécies da sua ${esc(c.huntBase || 'hunt')}). Para XP/ouro, Dano é o bônus que mais rende.`
+                      : `Nenhuma destas espécies faz outra hunt passar a sua ${esc(c.huntBase || 'atual')}, então hoje esta cartela não rende nada no seu foco.${
+                          c.alvos?.length && !c.opcoes.some((o) => c.alvos.includes(o.nome))
+                            ? ` As que renderiam são as da ${esc(c.huntBase)}: <b>${esc(c.alvos.join(', '))}</b> (só a roletada de pokémon pode trazê-las).`
+                            : ''
+                        }`
+                  }</div>`
+                : ''}
+              <ul style="margin:4px 0 0 18px;padding:0">${rol}</ul>
+            </div>`;
+        })
+        .join('');
+      const hora = new Date(a.fim).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      return `
+        <div style="padding:6px 10px;color:${COR.dim};border-bottom:1px solid #ffffff14">
+          O Prey vale até as <b style="color:${COR.txt}">${hora}</b> (faltam ${fmtTempo(horasRest)}). Ganhos em ${un} sobre a sua melhor hunt sem a cartela, no foco escolhido.
+        </div>
+        ${cards}
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px">Estrelas: chances do jogo (55% 1★ · 30% 2★ · 10% 3★ · 4,5% 4★ · 0,5% 5★). Roletar troca o valor atual por um sorteio novo, então pode piorar. A extensão não roleta nem escolhe sozinha: faça no jogo.</div>`;
     }
 
     function desenharStats() {
@@ -1103,12 +1882,17 @@
         .slice(0, statsMostrar)
         .map((r, i) => {
           const atual = r.slug === slug;
-          const medido = atual ? abatesMedidos(slug) : null;
+          const agoraMed = atual && !r.medida ? abatesMedidos(slug) : null;
+          const m = r.medida;
+          const quando = m ? new Date(m.em).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+          const celAbates = m
+            ? `<span title="Medido: ${m.abates} abates em ${m.min} min (${quando}, seu pokémon no Nv ${m.pkNivel}). O modelo previa ${Math.round(r.kphModelo)}/h; XP/h e ouro/h desta linha já usam o medido.">● ${Math.round(r.kph)}</span><br><small style="color:${COR.dim}">modelo ${Math.round(r.kphModelo)}</small>`
+            : `${Math.round(r.kph)}${agoraMed ? `<br><small style="color:#d8b4fe" title="medindo agora (${agoraMed.abates} abates em ${agoraMed.min} min); a partir de 30 abates em 5 min passa a valer no ranking">● ${Math.round(agoraMed.kph)}</small>` : ''}`;
           return `<tr style="${atual ? 'background:#a855f733;' : ''}border-top:1px solid #ffffff14">
             <td style="${td};color:${COR.dim}">${i + 1}</td>
-            <td style="padding:4px 6px"><b>${esc(r.nome)}</b>${atual ? ' <span style="color:#d8b4fe">◀ aqui</span>' : ''}<br><small style="color:${COR.dim}">${esc(r.area)} · Nv ${r.nivel} · ${esc(r.melhor)} ×${r.mult.toFixed(2).replace('.', ',')}</small></td>
+            <td style="padding:4px 6px"><b>${esc(r.nome)}</b>${atual ? ' <span style="color:#d8b4fe">◀ aqui</span>' : ''}<br><small style="color:${COR.dim}">${esc(r.area)} · Nv ${r.nivel} · ${esc(r.melhor)} ×${r.mult.toFixed(2).replace('.', ',')}</small>${r.prey?.length ? `<br><small style="color:#fcd34d" title="Bônus das suas cartelas de Prey de hoje (já somados nos números)">★ Prey: ${esc(r.prey.join(' · '))}</small>` : ''}</td>
             <td style="${td}${chave === 'xph' ? ';font-weight:700' : ''}">${fmt(r.xph)}</td>
-            <td style="${td}">${Math.round(r.kph)}${medido ? `<br><small style="color:#d8b4fe" title="medido nesta sessão">● ${Math.round(medido)}</small>` : ''}</td>
+            <td style="${td}">${celAbates}</td>
             <td style="${td}">${r.tKill < 1 ? '&lt;1' : r.tKill.toFixed(1).replace('.', ',')} s</td>
             <td style="${td};color:${corRisco(r.risco)}">${r.risco >= 1 ? '☠' : r.risco >= 0.5 ? '⚠' : '✓'} ${Math.round(r.risco * 100)}%</td>
             <td style="${td}${chave === 'ouroh' ? ';font-weight:700' : ''}">${fmt(r.ouroh)}</td>
@@ -1117,6 +1901,11 @@
         })
         .join('');
       const dia = ctx.diaTipo ? ` · dia ${esc(ctx.diaTipo)}${ctx.escudo ? ' (Shield do Novato)' : ''}` : '';
+      const rotPrey = { dano: (v) => `+${v}% dano`, defesa: (v) => `−${v}% dano recebido`, captura: (v) => `+${v}% captura`, spawn: (v) => `+${v} spawn` };
+      const preyTxt = (ctx.prey || [])
+        .map((e) => `${esc(CAT.esp.get(Number(e.pk))?.name || '#' + e.pk)} ${rotPrey[e.bonus]?.(e.valor) ?? ''} (${e.est}★)`)
+        .join(' · ');
+      const linhaPrey = preyTxt ? ` · <span style="color:#fcd34d">★ Prey: ${preyTxt}</span>` : '';
       const bt = (f, rot) =>
         `<button data-foco-st="${f}" style="border:0;border-radius:5px;padding:3px 10px;cursor:pointer;font:600 12px system-ui;background:${CONFIG.criterio === f ? COR.on : COR.off};color:${CONFIG.criterio === f ? '#fff' : COR.txt}">${rot}</button>`;
       el.innerHTML = `
@@ -1127,8 +1916,12 @@
           <button data-fechar style="border:0;background:none;color:${COR.txt};font-size:18px;cursor:pointer;padding:0 4px" title="Fechar">×</button>
         </div>
         <div style="padding:6px 10px;color:${COR.dim};border-bottom:1px solid #ffffff14">
-          Bônus de XP ×${ctx.bonusTr.toFixed(2).replace('.', ',')} · loot +${Math.round(ctx.bonusLoot)}%${dia} · ${lista.length} hunts liberadas (nível ${nivelTreinador()})
+          Bônus de XP ×${ctx.bonusTr.toFixed(2).replace('.', ',')} · loot +${Math.round(ctx.bonusLoot)}%${dia}${linhaPrey} · ${lista.length} hunts liberadas (nível ${nivelTreinador()})
         </div>
+        ${abasStatsHtml()}
+        ${statsVista !== 'hunts'
+          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : htmlPrey()}</div>`
+          : `${metasHtml(lista)}
         <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14">
           <label title="Quantas vezes tentar trocar de hunt esperando uma brecha sem combate (~3 s cada) antes de pausar o combate / desistir">
             Tentativas de troca
@@ -1148,26 +1941,49 @@
             <tbody>${linhas}</tbody>
           </table>
           ${lista.length > statsMostrar ? `<div style="text-align:center;padding:8px"><button data-mais style="border:0;border-radius:5px;padding:4px 12px;cursor:pointer;background:${COR.off};color:${COR.txt}">mostrar mais (${lista.length - statsMostrar})</button></div>` : ''}
-        </div>
+        </div>`}
         <div style="padding:6px 10px;color:${COR.dim};font-size:11px;border-top:1px solid #ffffff14">
           AutoHunt v${VERSAO} · cálculo próprio com as fórmulas da Pokepédia e os dados do jogo v${esc(CAT?.versao || '?')} ·
-          abates/h inclui o tempo andando até o próximo selvagem (média) · ● = medido agora nesta hunt ·
-          risco = quanto do seu HP o golpe mais forte do selvagem tira · não conta Z-Move, Prey, Bestiário nem bônus de ginásio${apoioHtml()}
+          abates/h inclui o tempo andando até o próximo selvagem (média) · ● = medido onde você já caçou com este pokémon (vale por 14 dias e substitui a estimativa) ·
+          risco = quanto do seu HP o golpe mais forte do selvagem tira · ★ Prey = bônus das suas cartelas de hoje, já somados · não conta Z-Move, Bestiário nem bônus de ginásio${apoioHtml()}
         </div>`;
       el.querySelector('[data-fechar]').onclick = () => alternarStats(false);
-      el.querySelector('[data-cfg-tentativas]').onchange = (e) => {
+      (el.querySelector('[data-cfg-tentativas]') || {}).onchange = (e) => {
         const v = Math.max(1, Math.min(100, Math.round(Number(e.target.value) || 10)));
         e.target.value = v;
         CONFIG.tentativasTroca = v;
         salvarPref('tentativasTroca', v);
         log(`tentativas de troca: ${v}`);
       };
-      el.querySelector('[data-cfg-desistir]').onchange = (e) => {
+      (el.querySelector('[data-cfg-desistir]') || {}).onchange = (e) => {
         CONFIG.desistirSeTravar = e.target.checked;
         salvarPref('desistirSeTravar', e.target.checked);
         log(`desistir do combate se travar: ${e.target.checked ? 'sim' : 'não'}`);
       };
       el.querySelectorAll('[data-foco-st]').forEach((b) => (b.onclick = () => mudarFoco(b.dataset.focoSt)));
+      el.querySelectorAll('[data-vista]').forEach(
+        (b) =>
+          (b.onclick = () => {
+            statsVista = b.dataset.vista;
+            if (statsVista !== 'hunts') {
+              const area = el.querySelector('[data-vista]')?.parentElement?.nextElementSibling;
+              if (area) area.innerHTML = '<div style="padding:16px;opacity:.8">calculando…</div>';
+            }
+            setTimeout(() => desenharStats(), 30);
+          })
+      );
+      (el.querySelector('[data-meta-nivel]') || {}).onchange = (e) => {
+        const v = Math.max(0, Math.round(Number(e.target.value) || 0));
+        salvarPref('metaNivel', v || null);
+        e.target.blur();
+        desenharStats();
+      };
+      (el.querySelector('[data-meta-ouro]') || {}).onchange = (e) => {
+        const v = Math.max(0, numExt(e.target.value));
+        salvarPref('metaOuro', v || null);
+        e.target.blur();
+        desenharStats();
+      };
       el.querySelector('[data-mais]')?.addEventListener('click', () => {
         statsMostrar += 25;
         desenharStats();
@@ -1192,6 +2008,439 @@
       arrastavel(el.querySelector('[data-alca]'));
     }
 
+    // Painel 💰 Vale comprar? (anúncios de pokémon vistos no Mercado do jogo)
+    let mercadoTimer = null;
+    let mercadoDesenhoPendente = null;
+    async function alternarMercado(forcar) {
+      const abrir = forcar ?? modoDrop !== 'mercado';
+      if (!abrir) return fecharDrop();
+      const el = abrirDrop('mercado');
+      if (!el) return;
+      mercadoAberto = true;
+      statsAberto = false;
+      comprasAberto = false;
+      el.innerHTML = `<div style="padding:16px;opacity:.8">carregando dados do jogo…</div>`;
+      try {
+        await garantirDados();
+        await catalogo();
+      } catch (e) {
+        el.innerHTML = `<div style="padding:16px">não consegui carregar os dados do jogo: ${esc(e?.message || e)}</div>`;
+        return;
+      }
+      desenharMercado();
+    }
+    // Chamado quando chegam anúncios novos do Mercado: redesenha (sem atrapalhar quem está mexendo no painel).
+    function aoNovosAnuncios(forcar = false) {
+      if (!mercadoAberto) return;
+      clearTimeout(mercadoDesenhoPendente);
+      mercadoDesenhoPendente = setTimeout(() => {
+        const painel = document.getElementById('autohunt-mercado');
+        if (mercadoAberto && (forcar || !painel?.contains(document.activeElement))) desenharMercado();
+      }, 400);
+    }
+
+    function desenharMercado() {
+      const el = document.getElementById('autohunt-mercado');
+      if (!el || !mercadoAberto) return;
+      const base = baseDoMercado();
+      const soOuro = lerPref('mercadoSoOuro', true);
+      const soUsaveis = lerPref('mercadoSoUsaveis', true);
+      const soMelhores = lerPref('mercadoSoMelhores', true);
+      const focoOuro = CONFIG.criterio === 'ouro';
+      const bt = (f, rot) =>
+        `<button data-foco-mk="${f}" style="border:0;border-radius:5px;padding:3px 10px;cursor:pointer;font:600 12px system-ui;background:${CONFIG.criterio === f ? COR.on : COR.off};color:${CONFIG.criterio === f ? '#fff' : COR.txt}">${rot}</button>`;
+      const topo = `
+        <div data-alca style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #ffffff1f">
+          <b style="font-size:14px">💰 Vale comprar?</b>
+          <span style="color:${COR.dim}">${D.anuncios.size} anúncio(s) de pokémon vistos</span>
+          <span style="flex:1"></span>${bt('xp', 'XP/h')}${bt('ouro', 'Ouro/h')}
+          <button data-fechar style="border:0;background:none;color:${COR.txt};font-size:18px;cursor:pointer;padding:0 4px" title="Fechar">×</button>
+        </div>`;
+      const rodape = `
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px;border-top:1px solid #ffffff14">
+          Só lê os anúncios que o próprio Mercado do jogo já mostrou (não faz pedidos ao servidor). Stats pela fórmula do jogo
+          (nível, IV, qualidade, potencial, shiny), golpes aprendidos até o nível do anúncio, nas suas hunts liberadas, com os seus
+          bônus e Prey de hoje. Seu pokémon é medido com a mesma régua. Não conta Z-Move, TM, item segurado, Bestiário nem ginásio,
+          e nem o valor de revenda. Estimativa, não garantia.${apoioHtml()}
+        </div>`;
+      if (!base) {
+        el.innerHTML = `${topo}<div style="padding:16px">esperando os dados do jogo (pokémon ativo, hunts)…</div>${rodape}`;
+        ligarMercado(el);
+        return;
+      }
+      const chave = focoOuro ? 'ouroh' : 'xph';
+      const todos = [...D.anuncios.values()].map((a) => avaliarAnuncio(a, base)).filter(Boolean);
+      const lista = todos
+        .filter((r) => (!soOuro || r.a.moeda === 'gold') && (!soUsaveis || r.usavel) && (!soMelhores || r.melhor[chave] > base.melhor[chave]))
+        .sort((x, y) => {
+          if (focoOuro) {
+            if (x.paga != null || y.paga != null) return (x.paga ?? Infinity) - (y.paga ?? Infinity);
+            return y.dOuro - x.dOuro;
+          }
+          // foco XP: mais XP/h a mais por ouro gasto (gemas no fim)
+          const ef = (r) => (r.a.moeda === 'gold' && r.dXp > 0 ? r.dXp / r.a.preco : -Infinity);
+          return ef(y) - ef(x) || y.dXp - x.dXp;
+        });
+      const th = `text-align:right;padding:4px 6px;font-weight:600;color:${COR.dim}`;
+      const td = 'text-align:right;padding:4px 6px;white-space:nowrap';
+      const delta = (v) => (v > 0 ? `<small style="color:#7ee08a">+${fmt(v)}</small>` : v < 0 ? `<small style="color:#ff8a8a">−${fmt(-v)}</small>` : '<small>=</small>');
+      const preco = (a) => (a.moeda === 'orb' ? `${fmt(a.preco)} 💎` : `${fmt(a.preco)}`);
+      const pot = (n) => (Number(n) > 1 ? ` · P${n}` : '');
+      // Quando dá para comprar: ouro que falta ÷ ouro/h (medido na sessão; senão o calculado da hunt atual).
+      const ouroTem = Number(D.estado?.gold) || 0;
+      const rt = ritmoAtual(ranking());
+      const juntaH = rt.ouroh > 0 ? rt.ouroh : base.melhor.ouroh;
+      const juntaMedido = rt.ouroh > 0 && rt.ouroMedido;
+      const quandoCompra = (a) => {
+        if (a.moeda !== 'gold') return '';
+        const falta = a.preco - ouroTem;
+        if (falta <= 0) return '<br><small style="color:#7ee08a;font-weight:400">✓ dá pra comprar</small>';
+        if (!(juntaH > 0)) return '';
+        const h = falta / juntaH;
+        const q = fmtQuando(h);
+        return `<br><small style="color:${COR.dim};font-weight:400" title="Faltam ${fmt(falta)} de ouro${q ? ' · ' + q : ''}">compra em ~${fmtTempo(h)}</small>`;
+      };
+      // Decisão inteligente para os 80 primeiros (espera para juntar + os dois subindo de nível), reordenados pelo ganho.
+      const cfg = cfgDecisao(base);
+      const visiveis = lista.slice(0, 80).map((r) => ({ ...r, dec: decidirCompra(r, base, cfg) }));
+      const peso = (r) => (r.dec?.tipo === 'gemas' || r.dec?.tipo === 'bloqueado' || !r.dec ? -Infinity : focoOuro ? r.dec.ganho : r.dec.ganhoXp);
+      visiveis.sort((x, y) => peso(y) - peso(x));
+      const dias = (h) => fmtTempo(h);
+      const vered = (r) => {
+        const d = r.dec;
+        if (!d) return `<small style="color:${COR.dim}">sem dados</small>`;
+        if (d.tipo === 'gemas') return `<small style="color:${COR.dim}">pago em gemas</small>`;
+        if (d.tipo === 'bloqueado') return `<small style="color:#ffb74d">🔒 ainda não dá pra usar</small>`;
+        const selo = {
+          boa: ['✅ Compra boa', '#7ee08a'],
+          marginal: ['🤔 Marginal', '#fcd34d'],
+          longe: ['⏳ Só a longo prazo', '#ffb74d'],
+          nao: ['❌ Não compensa', '#ff8a8a'],
+          'sem-ouro': ['❌ Não junta a tempo', '#ff8a8a'],
+        }[d.tipo];
+        const sinal = (v) => (v >= 0 ? '+' : '−') + fmt(Math.abs(v));
+        const compra = d.tCompra ? 'compra em ' + dias(d.tCompra) + ' · ' : '';
+        const linha2 =
+          d.tipo === 'sem-ouro'
+            ? `não junta ${fmt(r.a.preco)} em ${cfg.dias} dias`
+            : focoOuro
+              ? `${compra}${d.tPaga ? 'se paga em ' + dias(d.tPaga) : d.tPagaExtra ? 'se paga em ~' + dias(d.tPagaExtra) : 'não se paga'}`
+              : `${compra}${d.horasAdiantadas > 0 ? 'adianta ~' + dias(d.horasAdiantadas) + ' de XP' : 'não adianta XP'}`;
+        const linha3 =
+          d.tipo === 'sem-ouro'
+            ? ''
+            : focoOuro
+              ? `em ${cfg.dias}d: ${sinal(d.ganho)} ouro`
+              : `em ${cfg.dias}d: ${sinal(d.ganhoXp)} xp (${d.pctXp >= 0 ? '+' : '−'}${Math.abs(Math.round(d.pctXp * 100))}%) · ${sinal(d.ganho)} ouro`;
+        const bom = focoOuro ? d.ganho >= 0 : d.ganhoXp > 0;
+        const dica =
+          `Simulação de ${cfg.dias} dias jogando ${cfg.horasDia}h/dia, caçando na melhor hunt de ${focoOuro ? 'ouro' : 'XP'}.
+` +
+          `${focoOuro ? 'Veredito em ouro: ✅ se paga e sobra ≥10% do preço.' : 'Veredito em XP: ✅ ≥10% mais XP no horizonte · 🤔 3–10% · ❌ <3%.'}
+` +
+          `Seu: Nv ${d.meu.de}${d.meu.naCompra != null ? ' → ' + d.meu.naCompra + ' na hora da compra' : ''} → ${d.meu.fim} se ficar com ele.
+` +
+          `Novo: Nv ${d.novo.de} → ${d.novo.fim} no fim (limite: seu nível + 5).
+` +
+          `Ganho = ouro comprando (já pago o preço) − ouro sem comprar, no fim do horizonte.`;
+        return `<span title="${esc(dica)}"><b style="color:${selo[1]}">${selo[0]}</b><br><small style="color:${COR.dim}">${linha2}</small>${linha3 ? `<br><small style="color:${bom ? '#7ee08a' : '#ff8a8a'}">${linha3}</small>` : ''}</span>`;
+      };
+      const linhas = visiveis
+        .map((r) => {
+          const pk = r.pk;
+          const q = String(Math.round(pk.quality * 100) / 100).replace('.', ',');
+          const aviso = !r.usavel ? `<br><small style="color:#ffb74d">só no seu nível ${pk.level - 5} (você é ${D.estado.level})</small>` : '';
+          return `<tr style="border-top:1px solid #ffffff14">
+            <td style="padding:4px 6px"><b>${pk.shiny ? '✨ ' : ''}${esc(pk.nome)}</b> <small style="color:${COR.dim}">Nv ${pk.level}${pot(pk.potencia)} · Q ${q} · IV ${pk.ivTotal}</small>${aviso}</td>
+            <td style="${td};font-weight:700">${preco(r.a)}${quandoCompra(r.a)}</td>
+            <td style="padding:4px 6px"><small>${esc(r.melhor.nome)}</small><br><small style="color:${COR.dim}">Nv ${r.melhor.nivel} · risco ${Math.round(r.melhor.risco * 100)}%</small></td>
+            <td style="${td}${!focoOuro ? ';font-weight:700' : ''}">${fmt(r.melhor.xph)}<br>${delta(r.dXp)}</td>
+            <td style="${td}${focoOuro ? ';font-weight:700' : ''}">${fmt(r.melhor.ouroh)}<br>${delta(r.dOuro)}</td>
+            <td style="${td};text-align:left">${vered(r)}</td>
+          </tr>`;
+        })
+        .join('');
+      const chk = (k, v, rot, dica) => `<label title="${esc(dica)}"><input type="checkbox" data-mk-pref="${k}" ${v ? 'checked' : ''}> ${rot}</label>`;
+      const vazio = !D.anuncios.size
+        ? `Abra o <b>Mercado</b> do jogo na parte de <b>Pokémon</b> e navegue pelos anúncios (filtros, páginas, espécies).
+           Cada anúncio que aparecer lá é avaliado aqui automaticamente.`
+        : todos.length
+          ? 'Nenhum anúncio passou nos filtros. Desmarque algum filtro acima ou navegue por mais anúncios no Mercado.'
+          : 'Os anúncios vistos não trazem IV/espécie que eu consiga ler. Abra a lista de anúncios (não a vitrine de espécies).';
+      const bm = base.melhor;
+      REC_MERCADO = filtrosRecomendados(base, ouroTem, juntaH);
+      el.innerHTML = `${topo}
+        <div style="padding:6px 10px;color:${COR.dim};border-bottom:1px solid #ffffff14">
+          Seu: <b style="color:${COR.txt}">${esc(base.nome || base.pk.nome)}</b> Nv ${base.level} → ${esc(bm.nome)} ·
+          ${fmt(bm.xph)} xp/h · ${fmt(bm.ouroh)} ouro/h${base.formula ? '' : ' <small>(stats do servidor)</small>'}<br>
+          Você tem <b style="color:${COR.txt}">${fmt(ouroTem)}</b> de ouro · juntando ~${fmt(juntaH)}/h
+          <small>(${juntaMedido ? `● medido nos últimos ${rt.min} min, já descontando compras` : 'calculado'})</small><br>
+          ${(() => {
+            const c = cfgDecisao(base);
+            const x = (v) => '×' + v.toFixed(2).replace('.', ',');
+            const partes = [c.medOuro ? 'ouro ' + x(c.k) : '', c.medXp ? 'XP ' + x(c.kXp) : '', c.medPk ? 'XP do pokémon ' + x(c.kPk) : ''].filter(Boolean);
+            return partes.length
+              ? `<small title="Real medido nesta hunt ÷ o que o modelo previa para ela. A simulação do 'Vale a pena?' usa esses ajustes.">🎯 modelo ajustado pelo medido (${c.min} min): ${partes.join(' · ')}</small>`
+              : `<small>🎯 modelo ainda sem ajuste: fique ~5 min na mesma hunt para eu medir ouro, XP e o XP do pokémon</small>`;
+          })()}
+        </div>
+        ${htmlRecomendado(REC_MERCADO)}
+        <div style="padding:6px 10px;display:flex;flex-wrap:wrap;gap:6px 16px;border-bottom:1px solid #ffffff14">
+          ${chk('mercadoSoMelhores', soMelhores, 'só os melhores que o meu', 'Esconde anúncios que rendem menos que o seu pokémon no foco escolhido')}
+          ${chk('mercadoSoUsaveis', soUsaveis, 'só os que já posso usar', 'Você só usa pokémon até o seu nível de treinador + 5')}
+          ${chk('mercadoSoOuro', soOuro, 'só à venda por ouro', 'Esconde anúncios em gemas (shiny só sai por gemas)')}
+          <span title="Até quando comparar: comprar agora/quando juntar vs ficar com o seu">Horizonte <input data-mk-num="mkHorizonte" type="number" min="1" max="60" value="${cfgDecisao(base).dias}" style="width:44px;padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt};text-align:right"> dias</span>
+          <span title="Quantas horas por dia o jogo fica caçando">jogando <input data-mk-num="mkHorasDia" type="number" min="1" max="24" value="${cfgDecisao(base).horasDia}" style="width:40px;padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt};text-align:right"> h/dia</span>
+          <span style="flex:1"></span>
+          <button data-mk-limpar style="border:0;border-radius:5px;padding:2px 10px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Esquecer os anúncios já vistos">limpar</button>
+        </div>
+        <div style="overflow:auto;flex:1;min-height:0">
+          ${lista.length
+            ? `<table style="width:100%;border-collapse:collapse">
+                <thead><tr>
+                  <th style="${th};text-align:left">Pokémon</th><th style="${th}">Preço</th><th style="${th};text-align:left">Melhor hunt</th>
+                  <th style="${th}">XP/h</th><th style="${th}">Ouro/h</th><th style="${th};text-align:left" title="Simula o horizonte: junta o ouro, compra, e os dois pokémon subindo de nível. Passe o mouse em cada linha para ver a conta.">Vale a pena?</th>
+                </tr></thead>
+                <tbody>${linhas}</tbody>
+              </table>
+              ${lista.length > 80 ? `<div style="text-align:center;padding:6px;color:${COR.dim}">mostrando 80 de ${lista.length}</div>` : ''}`
+            : `<div style="padding:16px;line-height:1.5">${vazio}</div>`}
+        </div>
+        ${rodape}`;
+      ligarMercado(el);
+    }
+    // ── Filtro recomendado para o Mercado do jogo ──
+    const TIPOS_ATQ = ['NORMAL', 'FIRE', 'WATER', 'GRASS', 'ELECTRIC', 'ICE', 'FIGHTING', 'POISON', 'GROUND', 'FLYING', 'PSYCHIC', 'BUG', 'ROCK', 'GHOST', 'DRAGON', 'DARK', 'STEEL', 'FAIRY'];
+    const BONUS_POT = [0, 0.05, 0.1, 0.25, 1];
+    let REC_MERCADO = null;
+    let mkStatus = '';
+    function filtrosRecomendados(base, ouroTem, juntaH) {
+      const E = D.estado;
+      const W = D.welcome;
+      const nivelMax = (Number(E.level) || 1) + 5;
+      // Nível mínimo em que um P5 de qualidade boa (~1,4) já empata com o seu (stats ∝ nível × potencial × qualidade^0,8).
+      const pk = base.pk;
+      const forcaMeu = (Number(pk.level) || 1) * (1 + (BONUS_POT[(Math.round(pk.potencia) || 1) - 1] ?? 0)) * (pk.shiny ? 3 : 1) * (Number(pk.quality) || 1) ** 0.8;
+      const nivelMin = Math.max(1, Math.min(nivelMax, Math.floor(forcaMeu / (2 * 1.4 ** 0.8))));
+      // Preço máximo: o ouro que você tem + o que junta em ~7 dias.
+      let precoMax = 0;
+      if (juntaH > 0) {
+        const bruto = ouroTem + juntaH * 24 * 7;
+        const pot10 = 10 ** Math.max(0, Math.floor(Math.log10(bruto)) - 1);
+        precoMax = Math.round(bruto / pot10) * pot10;
+      }
+      // Tipos que batem forte nas espécies da sua melhor hunt atual.
+      const hunt = (W?.hunts || []).find((h) => h.slug === base.melhor.slug);
+      let tipos = [];
+      const ef = CAT?.mods?.ef;
+      if (hunt?.especies?.length && ef?.efetividade) {
+        const tot = hunt.especies.reduce((s, e) => s + (e.pontos || 0), 0) || 1;
+        tipos = TIPOS_ATQ.map((T) => {
+          let sc = 0;
+          for (const se of hunt.especies) {
+            const s = CAT.esp.get(se.pokeId);
+            if (s) sc += (ef.efetividade(T, s.type1, s.type2 || null, W.tabelaTipos || {}) * (se.pontos || 0)) / tot;
+          }
+          return { T, sc };
+        })
+          .filter((x) => x.sc >= 1.75)
+          .sort((a, b) => b.sc - a.sc)
+          .slice(0, 3)
+          .map((x) => x.T);
+      }
+      return { nivelMin, nivelMax, precoMax, tipos, hunt: base.melhor.nome };
+    }
+    // Filtro que vale: o que você editou no painel (salvo) ou, se vazio, o recomendado.
+    function filtroEfetivo(rec) {
+      const v = (k, padrao) => {
+        const x = lerPref(k, null);
+        return x === null || x === '' ? padrao : Number(x);
+      };
+      return {
+        ...rec,
+        nivelMin: v('mkNivelMin', rec.nivelMin),
+        nivelMax: v('mkNivelMax', rec.nivelMax),
+        precoMax: v('mkPrecoMax', rec.precoMax),
+        potMin: v('mkPotMin', 0),
+        paginas: Math.max(1, Math.min(200, v('mkPaginas', 20))),
+        editado: ['mkNivelMin', 'mkNivelMax', 'mkPrecoMax', 'mkPotMin'].some((k) => lerPref(k, null) !== null),
+      };
+    }
+    function htmlRecomendado(rec) {
+      const f = filtroEfetivo(rec);
+      const usarTipos = lerPref('mercadoUsarTipos', true);
+      const tiposTxt = rec.tipos.length ? rec.tipos.join(' / ') : '';
+      const inp = (k, val, w, ph, dica, tipo = 'number') =>
+        `<input data-mk-num="${k}" type="${tipo}" value="${esc(val)}" placeholder="${esc(ph)}" title="${esc(dica)}"
+           style="width:${w}px;padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt};text-align:right">`;
+      const pag = D.mercadoPag;
+      const btn = (attr, rot, cor, dica) =>
+        `<button ${attr} style="border:0;border-radius:5px;padding:3px 12px;cursor:pointer;font:600 12px system-ui;background:${cor};color:#fff" title="${esc(dica)}">${rot}</button>`;
+      return `
+        <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;border-bottom:1px solid #ffffff14">
+          <b title="Recomendado: nível mínimo em que um P5 de qualidade boa já empata com o seu; máximo = seu nível + 5 (limite para usar); preço = o ouro que você tem + o que junta em ~7 dias. Edite à vontade.">🎯 Busca</b>
+          <span>Nível ${inp('mkNivelMin', f.nivelMin, 54, rec.nivelMin, `mínimo (recomendado ${rec.nivelMin})`)}–${inp('mkNivelMax', f.nivelMax, 54, rec.nivelMax, `máximo (recomendado ${rec.nivelMax})`)}</span>
+          <span>Potência ≥ ${inp('mkPotMin', f.potMin || '', 36, '—', 'potencial mínimo (1 a 5; vazio = qualquer)')}</span>
+          <span>Preço até ${inp('mkPrecoMax', f.precoMax ? fmt(f.precoMax) : '', 74, rec.precoMax ? fmt(rec.precoMax) : '—', `aceita 500 mil, 80 mi, 1 bi… (recomendado ${rec.precoMax ? fmt(rec.precoMax) : 'sem limite'})`, 'text')}</span>
+          ${tiposTxt ? `<label title="Tipos que batem forte nas espécies da ${esc(rec.hunt)}"><input type="checkbox" data-mk-pref="mercadoUsarTipos" ${usarTipos ? 'checked' : ''}> tipos ${esc(tiposTxt)} <small style="color:${COR.dim}">(fortes na ${esc(rec.hunt)})</small></label>` : ''}
+          ${f.editado ? `<button data-mk-reset style="border:0;background:none;color:#d8b4fe;cursor:pointer;padding:0" title="Voltar aos valores recomendados">↺ recomendado</button>` : ''}
+          <small style="color:${COR.dim}">Coins · mais baratos</small>
+          <span style="flex:1"></span>
+          <span>Páginas ${inp('mkPaginas', f.paginas, 48, 20, 'quantas páginas a varredura passa (uma a cada ~3 s)')}</span>
+          ${varredura
+            ? btn('data-mk-parar', '■ Parar', '#b45309', 'Parar a varredura')
+            : `${btn('data-mk-aplicar', 'Aplicar', COR.off, 'Só preenche esses filtros no Mercado do jogo')}
+               ${btn('data-mk-varrer', '▶ Aplicar e varrer', COR.on, 'Preenche os filtros e passa as páginas sozinho, uma a cada ~3 s')}`}
+          ${mkStatus || pag ? `<small style="width:100%;color:${COR.dim}">${esc(mkStatus)}${pag ? `${mkStatus ? ' · ' : ''}Mercado na página ${pag.pagina + 1} de ${pag.paginas} (${fmt(pag.total)} anúncios no filtro)` : ''}</small>` : ''}
+        </div>`;
+    }
+    // Varre as páginas clicando no › do próprio Mercado, devagar (~3 s por página), até o limite ou a última página.
+    let varredura = null;
+    async function varrerPaginas(maxPag) {
+      varredura = { parar: false, feitas: 0 };
+      try {
+        while (!varredura.parar && varredura.feitas < maxPag) {
+          if (!visivel($('#cm-busca'))) {
+            mkStatus = 'varredura parada: o Mercado foi fechado';
+            break;
+          }
+          const prox = $('#cm-paginas .cm-pag[data-ir="1"]');
+          if (!prox || prox.disabled) {
+            mkStatus = `varredura concluída: chegou na última página (${varredura.feitas} página(s) passadas)`;
+            break;
+          }
+          const antes = D.mercadoPag?.em;
+          prox.click();
+          if (!(await esperar(() => D.mercadoPag?.em !== antes, 10_000))) {
+            mkStatus = 'varredura parada: o Mercado não respondeu';
+            break;
+          }
+          varredura.feitas++;
+          mkStatus = `varrendo… ${varredura.feitas}/${maxPag} páginas · ${D.anuncios.size} anúncios lidos`;
+          aoNovosAnuncios(true);
+          await sleep(2500 + Math.random() * 1000);
+        }
+        if (varredura.parar) mkStatus = `varredura parada por você (${varredura.feitas} página(s))`;
+        else if (varredura.feitas >= maxPag) mkStatus = `varredura concluída: ${varredura.feitas} página(s) · ${D.anuncios.size} anúncios lidos`;
+      } finally {
+        varredura = null;
+        log(mkStatus);
+        desenharMercado();
+      }
+    }
+    // Preenche os filtros no Mercado do jogo clicando/digitando nos mesmos controles que o jogador usaria.
+    async function aplicarFiltrosNoMercado(rec, usarTipos) {
+      const aberto = () => visivel($('#cm-busca'));
+      if (!aberto()) {
+        $('button[data-modal="community"]')?.click();
+        if (!(await esperar(aberto, 6000))) return 'não consegui abrir o Mercado; abra ele e clique de novo';
+        await sleep(600);
+      }
+      const clicar = async (sel, cond = () => true) => {
+        const b = $(sel);
+        if (b && cond(b)) {
+          b.click();
+          await sleep(700);
+        }
+      };
+      const ligado = (b) => b.classList.contains('on');
+      await clicar('.cm-filtros .cm-filtro[data-tipo="pokemon"]', (b) => !ligado(b));
+      await clicar('.cm-filtros [data-moeda-filtro="gold"]', (b) => !ligado(b));
+      await clicar('#cm-agregar', ligado); // precisa da lista de anúncios, não da vitrine por espécie
+      // Tipos: limpa e marca os recomendados
+      const marcados = () => $$('#cm-tipos .cm-elem.on').map((b) => b.dataset.elem).filter(Boolean);
+      const querTipos = usarTipos ? rec.tipos : [];
+      if (marcados().join() !== querTipos.join()) {
+        if (marcados().length) await clicar('#cm-tipos .cm-elem[data-elem=""]');
+        for (const T of querTipos) await clicar(`#cm-tipos .cm-elem[data-elem="${T}"]`, (b) => !ligado(b));
+      }
+      // "Filtrar por" (nota da calculadora etc.) mede PvP/ginásio, não hunt: limpa
+      await clicar('#cm-filtrar .cm-crit-limpar');
+      const campo = (id, v) => {
+        const i = $(`#cm-${id}`);
+        if (!i || i.value === String(v)) return;
+        i.value = String(v);
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      const faixas = {
+        'nivel-min': rec.nivelMin, 'nivel-max': rec.nivelMax,
+        'pot-min': rec.potMin || '', 'pot-max': '', 'qual-min': '', 'qual-max': '', 'nota-min': '', 'nota-max': '', 'bst-min': '', 'bst-max': '',
+        'preco-min': '', 'preco-max': rec.precoMax || '',
+      };
+      for (const [id, v] of Object.entries(faixas)) campo(id, v);
+      await sleep(500);
+      const ordem = $('#cm-ordem');
+      if (ordem && ordem.value !== 'baratos') {
+        ordem.value = 'baratos';
+        ordem.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      // Esquece o que foi visto antes do filtro novo (as respostas do pedido final chegam depois desta marca).
+      // espera a resposta do filtro novo; aí esquece o que tinha sido visto com o filtro anterior
+      const marca = Date.now();
+      const veio = await esperar(() => D.mercadoPag?.em > marca, 6000);
+      if (veio) for (const [id, a] of D.anuncios) if (a.visto < marca) D.anuncios.delete(id);
+      CACHE_ANUNCIO.clear();
+      return `filtros aplicados às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
+    }
+
+    function ligarMercado(el) {
+      el.querySelector('[data-fechar]').onclick = () => alternarMercado(false);
+      const aplicar = async (e, varrer) => {
+        if (!REC_MERCADO || varredura) return;
+        const b = e.currentTarget;
+        b.blur();
+        b.disabled = true;
+        b.textContent = 'aplicando…';
+        const f = filtroEfetivo(REC_MERCADO);
+        let ok = false;
+        try {
+          mkStatus = await aplicarFiltrosNoMercado(f, lerPref('mercadoUsarTipos', true));
+          ok = /^filtros aplicados/.test(mkStatus);
+        } catch (err) {
+          mkStatus = `não consegui aplicar: ${err?.message || err}`;
+        }
+        log(mkStatus);
+        if (ok && varrer) return varrerPaginas(f.paginas - 1); // a 1ª página já veio com o filtro
+        desenharMercado();
+      };
+      el.querySelector('[data-mk-aplicar]')?.addEventListener('click', (e) => aplicar(e, false));
+      el.querySelector('[data-mk-varrer]')?.addEventListener('click', (e) => aplicar(e, true));
+      el.querySelector('[data-mk-parar]')?.addEventListener('click', () => {
+        if (varredura) varredura.parar = true;
+      });
+      el.querySelectorAll('[data-mk-num]').forEach(
+        (i) =>
+          (i.onchange = () => {
+            const k = i.dataset.mkNum;
+            const bruto = String(i.value).trim();
+            const v = !bruto ? null : k === 'mkPrecoMax' ? numExt(bruto) : Math.round(Number(bruto) || 0);
+            const teto = { mkPotMin: 5, mkHorizonte: 60, mkHorasDia: 24, mkPaginas: 200 }[k];
+            salvarPref(k, v === null || !(v > 0) ? null : teto ? Math.min(teto, v) : v);
+            i.blur();
+            desenharMercado();
+          })
+      );
+      el.querySelector('[data-mk-reset]')?.addEventListener('click', () => {
+        for (const k of ['mkNivelMin', 'mkNivelMax', 'mkPrecoMax', 'mkPotMin']) salvarPref(k, null);
+        desenharMercado();
+      });
+      el.querySelectorAll('[data-foco-mk]').forEach((b) => (b.onclick = () => mudarFoco(b.dataset.focoMk)));
+      el.querySelectorAll('[data-mk-pref]').forEach(
+        (c) =>
+          (c.onchange = () => {
+            salvarPref(c.dataset.mkPref, c.checked);
+            c.blur();
+            desenharMercado();
+          })
+      );
+      el.querySelector('[data-mk-limpar]')?.addEventListener('click', () => {
+        D.anuncios.clear();
+        CACHE_ANUNCIO.clear();
+        desenharMercado();
+      });
+      arrastavel(el.querySelector('[data-alca]'));
+    }
+
     // Painel 🛒 da auto compra
     let comprasAberto = false;
     let comprasTimer = null;
@@ -1202,6 +2451,7 @@
       if (!el) return;
       comprasAberto = true;
       statsAberto = false;
+      mercadoAberto = false;
       el.innerHTML = `<div style="padding:16px;opacity:.8">carregando…</div>`;
       await garantirDados();
       await itensNpc();

@@ -12,6 +12,14 @@ troca de hunt sozinha quando você sobe de nível e repõe bolas, poções e rev
   forte do selvagem tira). Usa as fórmulas da Pokepédia e os dados oficiais de espécies e golpes do jogo.
 - 🎯 **Troca automática de hunt** — quando outra hunt rende mais (foco em XP ou em Gold), troca pelo Mapa
   do jogo.
+- ⏱ **Metas** — quanto tempo falta para o próximo nível, para um nível alvo ou para juntar um valor de ouro,
+  no ritmo medido da sessão.
+- ★ **Prey** — os bônus das suas cartelas de hoje (dano, defesa, spawn) entram no cálculo das hunts, e a aba
+  ★ Prey diz qual das espécies escolher e se vale pagar para roletar de novo.
+- 🔁 **Meu time** — simula os seus pokémon em todas as hunts e mostra qual rende mais (e onde).
+- ● **Medido** — onde você já caçou, o ranking usa os abates/h reais em vez da estimativa.
+- 💰 **Vale comprar?** — avalia os pokémon que aparecem no Mercado do jogo: melhor hunt para cada um, quanto
+  rende a mais que o seu e em quanto tempo a compra se paga.
 - 🛒 **Auto compra** — repõe bolas, poções e revives quando o estoque fica abaixo do mínimo, sem gastar a
   reserva de ouro. Só ouro do jogo. Vem desligada.
 
