@@ -20,6 +20,8 @@ troca de hunt sozinha quando você sobe de nível e repõe bolas, poções e rev
 - ● **Medido** — onde você já caçou, o ranking usa os abates/h reais em vez da estimativa.
 - ✨ **Shiny** — tempo médio para capturar um shiny em cada hunt, com a bola do seu auto-ball, o Shiny Boost
   e o Capture Boost (a mesma conta da coluna "Capturar shiny" da Pokedex), e qual hunt rende mais shiny.
+  A aba ✨ Shiny Hunt diz quanto cada shiny custa em ouro e em horas de farm de XP, compara com o preço de um
+  shiny no Mercado e mostra quanto os boosts (Loja, Kick, Twitch) encurtam a espera.
 - 📈 **Histórico** — XP, ouro, XP do pokémon, abates e pokémon novos por dia e por hunt, com a comparação da
   semana (fica salvo no navegador por 30 dias).
 - 💰 **Vale comprar?** — avalia os pokémon que aparecem no Mercado do jogo: melhor hunt para cada um, quanto
