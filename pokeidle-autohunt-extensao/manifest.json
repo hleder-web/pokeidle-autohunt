@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "AutoHunt para PokeIdle (não oficial)",
   "short_name": "AutoHunt",
-  "version": "2.14.0",
+  "version": "2.20.0",
   "description": "Mostra a melhor hunt do PokeIdle (XP/h, abates/h, risco, ouro/h), troca de hunt sozinho e repõe bolas, poções e revives.",
   "minimum_chrome_version": "111",
   "icons": {
