@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.17.0
+// @version      2.17.1
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.17.0';
+    const VERSAO = '2.17.1';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -335,6 +335,12 @@
         const s = document.createElement('script');
         s.type = 'module';
         s.nonce = nonce;
+        // módulo inexistente (404) ou com erro: falha na hora em vez de esperar os 20 s
+        s.addEventListener('error', () => {
+          clearTimeout(t);
+          delete window.__autoHuntMods[id];
+          falha(new Error('não consegui carregar ' + url));
+        }, { once: true });
         s.textContent =
           `import * as m from ${JSON.stringify(url)};` +
           `window.__autoHuntMods[${JSON.stringify(id)}] = m; dispatchEvent(new Event(${JSON.stringify(id)}));`;
@@ -356,7 +362,8 @@
             imp('ajustes-especie-espelho'),
             imp('golpes-planilhas'),
             imp('golpes-especiais'),
-            imp('herdar-golpes-orre'),
+            // o jogo tirou este módulo na v1.519.0 (404); se voltar, ainda é usado
+            imp('herdar-golpes-orre').catch(() => null),
             imp('herdar-base-outland'),
             imp('megas').catch(() => null),
             imp('tipo-efetividade'),
@@ -404,7 +411,7 @@
             for (const c of lista) if (outl.isOutlandPokeId?.(c.pokeId)) { c.evolvesToId = 0; c.evolveLevel = 0; }
           } catch {}
           for (const c of lista) golEsp.injetarGolpesEspeciais(c);
-          herdOrre.herdarGolpesOrre(lista);
+          herdOrre?.herdarGolpesOrre?.(lista);
           const esp = new Map(lista.map((c) => [c.pokeId, c]));
           try {
             for (const m of megas?.criarEspeciesMega?.(lista) ?? []) esp.set(m.pokeId, m);
