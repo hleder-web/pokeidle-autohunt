@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.16.0
+// @version      2.17.0
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.16.0';
+    const VERSAO = '2.17.0';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -209,6 +209,7 @@
         }
       } else if (m.t === 'batalha') {
         for (const ev of m.ev || []) {
+          try { rastEvento(ev); } catch (e) { log('rastreio falhou', e); }
           if (ev.k === 'morte' && ev.quem === 'selvagem') {
             D.abates.push({ ts: Date.now(), slug: D.estado?.huntSlug, pkId: D.estado?.activeId ?? null });
             try { histAbate(D.estado?.huntSlug); } catch {}
@@ -350,7 +351,7 @@
           // o primeiro import descobre se precisa do nonce; os demais seguem o mesmo caminho
           await importar(`/shared/tipo-efetividade.mjs${q}`);
           const imp = (p) => importar(`/shared/${p}.mjs${q}`);
-          const [outl, ajust, plan, golEsp, herdOrre, herdBase, megas, ef, cdm, rec, ha, prey, diaSaz, gin, cap, teto] = await Promise.all([
+          const [outl, ajust, plan, golEsp, herdOrre, herdBase, megas, ef, cdm, rec, ha, prey, diaSaz, gin, cap, teto, ovo, tmEl, evoRam, evoCruz, refSt, refPd] = await Promise.all([
             imp('outland'),
             imp('ajustes-especie-espelho'),
             imp('golpes-planilhas'),
@@ -367,6 +368,14 @@
             imp('ginasios').catch(() => null),
             imp('captura-degrau').catch(() => null),
             imp('teto-captura').catch(() => null),
+            // chance do Fragmento de Ovo Shiny por hunt (mesma regra que o jogo mostra na bancada do Ovo Shiny)
+            imp('ovo-shiny').catch(() => null),
+            // evolução, Z-Move (TM Elemental) e refino: para o 💸 Onde investir? e para contar o Z-Move no combate
+            imp('tm-elemental').catch(() => null),
+            imp('evolucoes-ramificadas').catch(() => null),
+            imp('evolucoes-cruzadas').catch(() => null),
+            imp('refino-stats').catch(() => null),
+            imp('refino-pedras').catch(() => null),
           ]);
           const get = (u) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);
           const base = await get('/assets/creatures.json');
@@ -388,6 +397,12 @@
           ajust.aplicarAjustesTipos((id) => lista.filter((c) => c.pokeId === id));
           plan.aplicarGolpesDasPlanilhas((id) => lista.filter((c) => c.pokeId === id));
           herdBase.herdarBaseOutland(lista);
+          // como o jogo: liga cadeias evolutivas truncadas e troca o nível de evolução 600 por 100 (só mexe em evolvesToId/evolveLevel)
+          try {
+            evoCruz?.aplicarCadeiasTruncadas?.(lista);
+            evoCruz?.normalizarEvolveLevel600?.(lista);
+            for (const c of lista) if (outl.isOutlandPokeId?.(c.pokeId)) { c.evolvesToId = 0; c.evolveLevel = 0; }
+          } catch {}
           for (const c of lista) golEsp.injetarGolpesEspeciais(c);
           herdOrre.herdarGolpesOrre(lista);
           const esp = new Map(lista.map((c) => [c.pokeId, c]));
@@ -400,7 +415,7 @@
             const est = teto?.montarEstagiosEvolutivos?.(lista, (id) => esp.get(id));
             if (est) for (const c of lista) if (c?.pokeId) tetos.set(c.pokeId, teto.tetoDeCaptura(c.pokeId, est));
           } catch {}
-          CAT = { esp, mods: { ef, cdm, rec, ha, prey, diaSaz, gin, cap, outl }, tetos, versao: v };
+          CAT = { esp, mods: { ef, cdm, rec, ha, prey, diaSaz, gin, cap, outl, ovo, tmEl, evoRam, refSt, refPd }, tetos, versao: v };
           log(`catálogo montado: ${esp.size} espécies (jogo v${v || '?'})`);
           return CAT;
         })().catch((e) => {
@@ -444,10 +459,13 @@
       const golpes = (espPk?.attacks || [])
         .filter((a) => (a.learnLevel || 1) <= pk.level && Number(a.power) > 0)
         .map((a) => ({ ...a, cd: cdm.cooldownGolpeComSpeed(a.cooldownMs || cdm.cooldownDoPoder(a.power), speedBase, ivSpd) / 1000 }));
-      // Z-Move aplicado no pokémon (Professor Carvalho): poder 2800, recarga 60 s
-      if (pk.tmElemental) {
+      // Z-Move do TM Elemental: o jogo põe na lista de golpes do pokémon (mesmo cooldown ajustado pelo Speed)
+      const tmGolpe = pk.tmElemental && CAT.mods.tmEl?.golpeTmElemental ? CAT.mods.tmEl.golpeTmElemental(pk.tmElemental, pk.tmFisico) : null;
+      if (tmGolpe) golpes.push({ ...tmGolpe, cd: cdm.cooldownGolpeComSpeed(tmGolpe.cooldownMs, speedBase, ivSpd) / 1000 });
+      else if (pk.tmElemental) {
+        // sem o módulo do jogo: Z-Move aplicado no pokémon (Professor Carvalho), poder 2800, recarga 60 s
         const tz = String(pk.tmElemental).toUpperCase();
-        golpes.push({ name: `Z-Move ${tz}`, power: 2800, type: tz, category: pk.tmFisico ? 'PHYSICAL' : 'SPECIAL', cd: 60 });
+        golpes.push({ name: `Z-Move ${tz}`, power: 2800, type: tz, category: pk.tmFisico ? 'PHYSICAL' : 'SPECIAL', cd: 60, tmElemental: tz });
       }
       return {
         W,
@@ -517,6 +535,7 @@
       const dInv = danoBase(ctx.pk.level, 30, ctx.st.atk, def) * 1.5 * eInv * ALEATORIO_MEDIO;
       let dps = dInv / ctx.T_INV;
       let melhor = { nome: 'Investida', d: dInv, cat: 'PHYSICAL' };
+      let tmD = 0;
       for (const g of ctx.golpes) {
         const esp = g.category === 'SPECIAL';
         const d =
@@ -524,11 +543,16 @@
           (ctx.tipos.includes(g.type) ? 1.5 : 1) *
           ctx.efAmp(g.type, t1, t2) *
           ALEATORIO_MEDIO;
+        // Z-Move (TM): 1 golpe enorme a cada ~60 s; não entra na média de dano: é tratado no tempo de abate (avaliar)
+        if (g.tmElemental) {
+          tmD = Math.max(tmD, d);
+          continue;
+        }
         if (d <= dInv) continue; // o pokemon prefere a Investida a um golpe pior
         dps += d / g.cd - (dInv / ctx.T_INV) * (ctx.T_INT / g.cd);
         if (d > melhor.d) melhor = { nome: g.name, d, cat: g.category };
       }
-      return { dps: Math.max(dps, 0.001), melhor: melhor.nome, melhorCat: melhor.cat, mult: Math.max(eInv, 0) };
+      return { dps: Math.max(dps, 0.001), melhor: melhor.nome, melhorCat: melhor.cat, mult: Math.max(eInv, 0), tmD };
     }
 
     // ── Shiny: o brilho é sorteado a cada arremesso (1 em 24.000; ×2 com Shiny Boost), uma bola por selvagem
@@ -625,6 +649,7 @@
         if (e.spawn) preyAqui.push(`+${e.spawn} spawn`);
       }
       let tKill = 0;
+      let tKillTm = 0;
       let risco = 0;
       let melhor = '';
       let melhorCat = 'PHYSICAL';
@@ -639,16 +664,21 @@
         const L = h.nivel;
         const fSel = ctx.diaTipo && !ctx.escudo && [s.type1, s.type2].includes(ctx.diaTipo) ? 2 : 1;
         let t = 0;
+        let tTm = 0;
         let r = null;
         for (const ivHp of IV_GRADE) {
           const hp = Math.round(statSel(s.baseHp, L, ivHp) * fSel) * 12 * ctx.multHp;
           for (const ivD of IV_GRADE) {
             r = dpsContra(ctx, s, L, ivD, fSel);
             // o 1º golpe sai na hora: o abate leva (golpes − 1) intervalos, não HP ÷ dps inteiro
-            t += Math.max(0, hp / (r.dps * pr.dano) - ctx.T_INT) / (IV_GRADE.length * IV_GRADE.length);
+            const tt = Math.max(0, hp / (r.dps * pr.dano) - ctx.T_INT);
+            t += tt / (IV_GRADE.length * IV_GRADE.length);
+            // abate em que o Z-Move abre a luta: o resto do HP sai no ritmo normal
+            tTm += (r.tmD > 0 ? Math.min(tt, Math.max(0, (hp - r.tmD * pr.dano) / (r.dps * pr.dano))) : tt) / (IV_GRADE.length * IV_GRADE.length);
           }
         }
         tKill += t * peso;
+        tKillTm += tTm * peso;
         melhor = r.melhor;
         melhorCat = r.melhorCat || melhorCat;
         mult = Math.max(mult, r.mult);
@@ -668,10 +698,19 @@
       }
       if (!conhecidas) return null;
       // disco AoE: cada golpe acerta vários selvagens juntos (estimativa de AOE_ALVOS por golpe)
-      if (ctx.aoe) tKill /= Math.min(AOE_ALVOS, porOnda);
+      if (ctx.aoe) {
+        tKill /= Math.min(AOE_ALVOS, porOnda);
+        tKillTm /= Math.min(AOE_ALVOS, porOnda);
+      }
       // tempo entre um abate e o próximo (andar até o selvagem, nova onda): calibrado em abates/h medidos no jogo
       // (v2.11: Onix 975, Rhydon 711, Ancient Pupitar 543 abates/h com o mesmo pokémon)
       const diluicao = extrasOnda ? PAUSA_ONDA_S / porOnda - PAUSA_ONDA_S / (porOnda + extrasOnda) : 0;
+      // Z-Move: sai 1 vez a cada cooldown; a fração dos abates que começa com ele fica mais curta
+      const gTm = ctx.golpes.find((g) => g.tmElemental);
+      if (gTm && gTm.cd > 0 && tKillTm < tKill) {
+        const ciclo = tKill + 2.07 + 1.6 * Math.exp(-tKill / 2.5) - diluicao;
+        tKill -= Math.min(1, ciclo / gTm.cd) * (tKill - tKillTm);
+      }
       const extra = 2.07 + 1.6 * Math.exp(-tKill / 2.5) - diluicao;
       const kph = 3600 / (tKill + extra);
       const { rec } = CAT.mods;
@@ -1574,6 +1613,61 @@
         h.seg += dt;
       }
       salvarHist();
+    }
+    // ── 📦 Rastreio real: abates, drops, arremessos e capturas por hunt (só lê os eventos de batalha) ──
+    let RAST = lerPref('rastreio', null);
+    if (!RAST || RAST.v !== 1) RAST = { v: 1, desde: Date.now(), hunts: {}, shinies: [], fugaInformada: false };
+    let rastSalvoEm = 0;
+    let rastMudou = false;
+    function salvarRast(forcar) {
+      if (!rastMudou || (!forcar && Date.now() - rastSalvoEm < 30_000)) return;
+      rastSalvoEm = Date.now();
+      rastMudou = false;
+      salvarPref('rastreio', RAST);
+    }
+    if (typeof addEventListener === 'function') addEventListener('pagehide', () => salvarRast(true));
+    const rastHunt = (slug) =>
+      RAST.hunts[slug] || (RAST.hunts[slug] = { abates: 0, drops: {}, nomes: {}, bolas: {}, capt: 0, shinyCapt: 0, fugiu: 0, fugiuShiny: 0, desde: Date.now() });
+    function rastEvento(ev) {
+      const slug = ev.safari ? 'safari' : D.estado?.safari?.dentro ? 'safari' : D.estado?.huntSlug || null;
+      if (!slug) return;
+      const H = rastHunt(slug);
+      if (ev.k === 'morte' && ev.quem === 'selvagem') {
+        H.abates++;
+        for (const d of Array.isArray(ev.drops) ? ev.drops : []) {
+          const id = d?.itemId ?? d?.nome;
+          if (id == null) continue;
+          H.drops[id] = (H.drops[id] || 0) + (Number(d.qtd) || 1);
+          if (d.nome && !H.nomes[id]) H.nomes[id] = String(d.nome).slice(0, 40);
+        }
+      } else if (ev.k === 'bola') {
+        const id = ev.ballId ?? '?';
+        const b = H.bolas[id] || (H.bolas[id] = [0, 0]);
+        b[0]++;
+        if (ev.sucesso) b[1]++;
+      } else if (ev.k === 'capturado') {
+        H.capt++;
+        if (ev.pokemon?.shiny) {
+          H.shinyCapt++;
+          RAST.shinies.push({ ts: Date.now(), nome: String(ev.pokemon.nome || '?').slice(0, 40), nivel: ev.pokemon.level ?? null, slug });
+          if (RAST.shinies.length > 100) RAST.shinies.splice(0, RAST.shinies.length - 100);
+          log(`✨ shiny capturado: ${ev.pokemon.nome} (${slug})`);
+          rastMudou = true;
+          salvarRast(true);
+          return;
+        }
+      } else if (ev.k === 'fugiu') {
+        H.fugiu++;
+        // o jogo hoje não diz se o que fugiu era shiny; se um dia disser, passa a contar aqui
+        const sh = ev.shiny ?? ev.pokemon?.shiny;
+        if (sh != null) RAST.fugaInformada = true;
+        if (sh) {
+          H.fugiuShiny++;
+          log(`💨 um shiny fugiu (${ev.nome ?? '?'})`);
+        }
+      } else return;
+      rastMudou = true;
+      salvarRast();
     }
     function histAbate(slug) {
       const d = histDia();
@@ -2557,12 +2651,17 @@
       const ab = (v, rot, dica) =>
         `<button data-vista="${v}" title="${esc(dica)}" style="border:0;border-radius:5px;padding:3px 10px;cursor:pointer;font:600 12px system-ui;background:${statsVista === v ? COR.on : COR.off};color:${statsVista === v ? '#fff' : COR.txt}">${rot}</button>`;
       return `
-        <div style="padding:6px 10px;display:flex;gap:6px;border-bottom:1px solid #ffffff14">
+        <div style="padding:6px 10px;display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid #ffffff14">
           ${ab('hunts', 'Hunts', 'Ranking das hunts para o pokémon ativo')}
           ${ab('time', '🔁 Meu time', 'Qual pokémon seu rende mais (e onde)')}
           ${ab('prey', '★ Prey', 'Qual espécie escolher nas cartelas e se vale roletar de novo')}
           ${ab('upg', '🔧 Upgrades', 'O que deixa o seu pokémon mais forte: Mega, Z-Move, AoE e refino')}
           ${ab('shiny', '✨ Shiny Hunt', 'Onde caçar shiny e se vale mais do que farmar XP/ouro')}
+          ${ab('shinyfrag', '🥚 Shiny & Fragmentos', 'Chance de shiny e de Fragmento de Ovo Shiny numa hunt à sua escolha, e qual bola usar')}
+          ${ab('medido', '📦 Medido', 'O que aconteceu de verdade: shinies, capturas, bolas e drops por hunt')}
+          ${ab('triagem', '🧺 Manter ou vender?', 'Quais pokémon seus vale manter, evoluir, anunciar ou vender no NPC')}
+          ${ab('refino', '💠 Plano de refino', 'Em qual status colocar as pedras de refino, para qualquer pokémon seu')}
+          ${ab('investir', '💸 Onde investir?', 'O que mais rende por ouro gasto: trocas grátis, compras no Mercado e roletadas do Prey')}
           ${ab('hist', '📈 Histórico', 'XP, ouro e abates por dia e por hunt')}
         </div>`;
     }
@@ -2698,6 +2797,1247 @@
       const melhor = top ? ` · melhor p/ shiny: <span title="Hunt liberada com mais shiny por hora">${esc(top.nome)} (1 a cada ${fmtIntervalo(1 / top.shinyh)})</span>` : '';
       const bola = info.bola ? `${esc(info.bola.nome)}${info.auto ? '' : ' (na mão)'}` : 'sem pokebola';
       return ` · ✨ 1 em ${fmt(1 / info.chance)}${info.boost > 1 ? ' (Shiny Boost)' : ''} · ${bola}${info.boostCap > 1 ? ' ×2 (Capture Boost)' : ''}${melhor}`;
+    }
+
+    // ── ✨ Aba "Shiny & Fragmentos": probabilidades numa hunt escolhida ──
+    // Só conta, em cima dos dados que o jogo já mandou para a página: não envia nada ao servidor,
+    // não clica em nada e não muda a hunt. Eventos raros e independentes por abate → processo de Poisson.
+    const nvTxt = (n) => (Number(n) || 0).toLocaleString('pt-BR');
+    let simSlug = lerPref('simHunt', null);
+    let simHoras = Number(lerPref('simHoras', null)) || 24;
+    const HORIZONTES = [1, 8, 24, 168, 720];
+    const pctTxt = (p) => {
+      if (!Number.isFinite(p) || p <= 0) return '0%';
+      if (p >= 0.9995) return '&gt;99,9%';
+      const v = p * 100;
+      return v.toLocaleString('pt-BR', { maximumFractionDigits: v < 0.01 ? 4 : v < 0.1 ? 3 : v < 10 ? 2 : 1 }) + '%';
+    };
+    const umEmTxt = (p) => (p > 0 ? `1 em ${fmt(1 / p)}` : '—');
+    const rotHoras = (h) => (h < 24 || h % 24 ? `${h}h` : `${h / 24} dia${h / 24 > 1 ? 's' : ''}`);
+    const tempoTxt = (h) => (!Number.isFinite(h) ? '—' : h > 24 * 365 * 3 ? 'mais de 3 anos' : fmtTempo(h));
+    // Poisson: chance de pelo menos k eventos quando a média esperada é mu.
+    function pAoMenos(k, mu) {
+      if (k <= 0) return 1;
+      if (!(mu > 0)) return 0;
+      let termo = Math.exp(-mu);
+      let soma = termo;
+      for (let i = 1; i < k; i++) {
+        termo *= mu / i;
+        soma += termo;
+      }
+      return Math.max(0, Math.min(1, 1 - soma));
+    }
+    // Horas até ter chance q de juntar k eventos, a lambda eventos por hora.
+    function horasParaChance(k, lambda, q) {
+      if (!(lambda > 0) || k <= 0) return k <= 0 ? 0 : Infinity;
+      let lo = 0;
+      let hi = k / lambda;
+      while (pAoMenos(k, lambda * hi) < q && hi < 1e9) hi *= 2;
+      for (let i = 0; i < 60; i++) {
+        const m = (lo + hi) / 2;
+        if (pAoMenos(k, lambda * m) < q) lo = m;
+        else hi = m;
+      }
+      return hi;
+    }
+    // Fragmento de Ovo Shiny: chance por selvagem derrotado na hunt (regra de shared/ovo-shiny.mjs).
+    const chanceFrag = (h) => {
+      const ovo = CAT?.mods?.ovo;
+      try {
+        return h && ovo?.chanceFragmentoOvoShiny ? Number(ovo.chanceFragmentoOvoShiny(h)) || 0 : 0;
+      } catch {
+        return 0;
+      }
+    };
+    function infoFragmento(h) {
+      const ovo = CAT?.mods?.ovo;
+      if (!ovo?.chanceFragmentoOvoShiny) return null;
+      const E = D.estado || {};
+      const degraus = ovo.DEGRAUS_FRAGMENTO_OVO_SHINY || [];
+      const degrau = ovo.degrauFragmentoOvoShiny ? ovo.degrauFragmentoOvoShiny(h.nivel) : 0;
+      const outland = h.area === 'outland';
+      const prox = outland ? null : (degraus.find((n) => n > h.nivel) ?? null);
+      const custo = Number(D.welcome?.ovoShiny?.custo) || Number(E.ovoShiny?.custo) || Number(ovo.CUSTO_FRAGMENTOS_OVO_SHINY) || 10;
+      const tem = Number(E.items?.[ovo.FRAGMENTO_OVO_SHINY_ID]) || 0;
+      return {
+        chance: chanceFrag(h),
+        degrau,
+        degraus: degraus.length,
+        outland,
+        prox,
+        chanceProx: prox != null && ovo.chanceDoDegrauOvoShiny ? Number(ovo.chanceDoDegrauOvoShiny(degrau + 1)) || 0 : 0,
+        custo,
+        tem,
+        prontos: Math.floor(tem / custo),
+        falta: custo - (tem % custo),
+        nivelMin: Number(ovo.NIVEL_MIN_FRAGMENTO_OVO_SHINY) || 5000,
+      };
+    }
+    function htmlShinyFrag(lista, ctx) {
+      const nivelTr = Number(ctx.E.level) || 1;
+      const hunts = (ctx.W.hunts || [])
+        .filter((h) => h.especies?.length)
+        .slice()
+        .sort((a, b) => a.nivel - b.nivel || String(a.nome).localeCompare(String(b.nome)));
+      if (!hunts.length) return `<div style="padding:16px">esperando a lista de hunts do jogo…</div>`;
+      if (!simSlug || !hunts.some((h) => h.slug === simSlug)) {
+        const aqui = slugAtual();
+        simSlug = aqui && hunts.some((h) => h.slug === aqui) ? aqui : lista[0]?.slug || hunts[0].slug;
+      }
+      const h = hunts.find((x) => x.slug === simSlug);
+      const liberada = h.nivel <= nivelTr;
+      let r = lista.find((x) => x.slug === h.slug) || null;
+      if (!r) {
+        r = avaliar(ctx, h);
+        if (r) r = aplicarMedida(r, ctx.pk.id);
+      }
+      const sh = ctx.shiny;
+      const fr = infoFragmento(h);
+      const inp = `padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt}`;
+      const th = 'text-align:right;padding:3px 6px;font-weight:600;color:' + COR.dim;
+      const td = 'text-align:right;padding:3px 6px;white-space:nowrap';
+      const opcoes = hunts
+        .map(
+          (x) =>
+            `<option value="${esc(x.slug)}"${x.slug === h.slug ? ' selected' : ''}>Nv ${nvTxt(x.nivel)} · ${esc(x.nome)} (${esc(x.area)})${x.nivel > nivelTr ? ' 🔒' : ''}${chanceFrag(x) > 0 ? ' 🥚' : ''}</option>`
+        )
+        .join('');
+      const topo = `
+        <div data-sim-topo style="padding:8px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14">
+          <label>Simular hunt <select data-sim-hunt style="max-width:330px;${inp}">${opcoes}</select></label>
+          <label title="Além de 1h, 8h, 1 dia, 7 dias e 30 dias">e também em <input data-sim-horas type="number" min="1" max="8760" step="1" value="${simHoras}" style="width:60px;text-align:right;${inp}"> horas</label>
+          <small style="color:${COR.dim}">🔒 = ainda não liberada · 🥚 = cai Fragmento de Ovo Shiny</small>
+        </div>`;
+      if (!r) return topo + `<div style="padding:16px">não conheço as espécies desta hunt no catálogo do jogo.</div>`;
+
+      const kph = r.kph;
+      const fonteKph = r.medida ? `● ${Math.round(kph)} abates/h (medido)` : `${Math.round(kph)} abates/h (estimado)`;
+      const aviso = !liberada
+        ? `<div style="padding:6px 10px;color:#fcd34d">🔒 Esta hunt pede Nv ${nvTxt(h.nivel)} (você está no ${nvTxt(nivelTr)}). Os números abaixo supõem que você já caçasse lá com o pokémon ativo.</div>`
+        : '';
+      const riscoTxt = `<span style="color:${r.risco >= 1 ? '#ff5d5d' : r.risco >= 0.5 ? '#ffb74d' : '#7ee08a'}">risco ${Math.round(r.risco * 100)}%</span>`;
+      const cab = `
+        <div style="padding:8px 10px;border-bottom:1px solid #ffffff14">
+          <b style="font-size:13px">${esc(h.nome)}</b> <span style="color:${COR.dim}">· ${esc(h.area)} · Nv ${nvTxt(h.nivel)}</span>${h.slug === slugAtual() ? ' <span style="color:#d8b4fe">◀ aqui</span>' : ''}<br>
+          <small style="color:${COR.dim}">com ${esc(ctx.pk.nome)} Nv ${ctx.pk.level}: ${fonteKph} · ${riscoTxt}</small>
+        </div>${aviso}`;
+
+      // ── Shiny ──
+      const temBola = !!sh?.bola;
+      const lambdaVer = temBola ? r.shinyEnc || 0 : 0; // shinies que aparecem por hora (o brilho só é sorteado no arremesso)
+      const lambdaCap = r.shinyh || 0; // shinies capturados por hora
+      const porAbateVer = kph > 0 ? lambdaVer / kph : 0;
+      const porAbateCap = kph > 0 ? lambdaCap / kph : 0;
+      const fechaPct = lambdaVer > 0 ? lambdaCap / lambdaVer : 0;
+      let blocoShiny;
+      if (!sh) {
+        blocoShiny = `<div style="padding:8px 10px;color:${COR.dim}">O jogo não mandou a chance de shiny nesta sessão.</div>`;
+      } else {
+        const totPts = h.especies.reduce((s, e) => s + (e.pontos || 0), 0) || 1;
+        const linhasEsp = h.especies
+          .map((se) => ({ se, s: CAT.esp.get(se.pokeId), parte: (se.pontos || 0) / totPts }))
+          .filter((x) => x.s)
+          .sort((a, b) => b.parte - a.parte)
+          .map(({ se, s, parte }) => {
+            const temSh = sh.tem(se.pokeId);
+            const cap = temSh && temBola ? sh.pCap(s) : 0;
+            return `<tr style="border-top:1px solid #ffffff10">
+              <td style="padding:3px 6px">${esc(s.name || '#' + se.pokeId)}</td>
+              <td style="${td}">${pctTxt(parte)}</td>
+              <td style="${td}">${temSh ? '✨' : '<small style="color:' + COR.dim + '">sem shiny</small>'}</td>
+              <td style="${td}">${temSh && temBola ? pctTxt(cap) : '—'}</td>
+              <td style="${td}">${temSh && temBola ? umEmTxt(sh.chance * parte * cap) : '—'}</td>
+            </tr>`;
+          })
+          .join('');
+        const resumo = temBola
+          ? `Brilho: <b>1 em ${fmt(1 / sh.chance)}</b> por arremesso${sh.boost > 1 ? ' (com Shiny Boost)' : ''} · bola: <b>${esc(sh.bola.nome)}</b>${sh.auto ? '' : ' <span style="color:#fcd34d">(👋 auto-ball desligado: conta como se você arremessasse em todos)</span>'}${sh.boostCap > 1 ? ' · Capture Boost ×2' : ''}<br>
+             Por abate: aparece shiny <b>${umEmTxt(porAbateVer)}</b> · captura shiny <b>${umEmTxt(porAbateCap)}</b> · a bola fecha em <b>${pctTxt(fechaPct)}</b> dos shinies desta hunt`
+          : `<span style="color:#fcd34d">Sem pokébola na mochila: o brilho só é sorteado quando você arremessa, então aqui não sai shiny.</span>`;
+        blocoShiny = `
+          <div style="${CARD}">
+            <b>✨ Shiny nesta hunt</b><br><small style="color:${COR.dim}">${resumo}</small>
+            <table style="width:100%;border-collapse:collapse;margin-top:6px">
+              <thead><tr><th style="${th};text-align:left">Espécie</th><th style="${th}" title="Parte dos spawns (pontos da hunt; não conta o Prey de spawn)">Spawns</th><th style="${th}">Forma shiny</th><th style="${th}" title="Chance da sua bola fechar nesta espécie">Bola fecha</th><th style="${th}" title="Chance de capturar um shiny desta espécie a cada abate na hunt">Shiny capturado</th></tr></thead>
+              <tbody>${linhasEsp}</tbody>
+            </table>
+          </div>`;
+      }
+
+      // ── 🎯 Qual bola usar: shiny capturado por hora e ouro gasto por shiny, bola a bola ──
+      const blocoBolas = sh ? htmlBolas(ctx, h, r) : '';
+
+      // ── Fragmentos ──
+      let blocoFrag;
+      const lambdaFrag = fr ? fr.chance * kph : 0;
+      if (!fr) {
+        blocoFrag = `<div style="${CARD};color:${COR.dim}">🥚 Não consegui carregar a regra dos fragmentos do jogo (shared/ovo-shiny.mjs).</div>`;
+      } else {
+        const posse = `Você tem <b>${fmt(fr.tem)}</b> fragmento${fr.tem === 1 ? '' : 's'}${fr.prontos ? ` · <span style="color:#7ee08a">já dá para fabricar ${fr.prontos} Ovo${fr.prontos > 1 ? 's' : ''} Shiny</span>` : ''} · faltam <b>${fr.falta}</b> para o ${fr.prontos ? 'próximo ' : ''}ovo (${fr.custo} por ovo)`;
+        let porque;
+        if (fr.chance > 0) {
+          porque = `Por abate: <b>${umEmTxt(fr.chance)}</b> (${pctTxt(fr.chance)}) · faixa ${fr.degrau} de ${fr.degraus} · <b>${(lambdaFrag).toLocaleString('pt-BR', { maximumFractionDigits: 4 })}</b> fragmentos/h${
+            fr.prox != null ? `<br>Na próxima faixa (hunts Nv ${nvTxt(fr.prox)}+) sobe para ${umEmTxt(fr.chanceProx)}.` : ''
+          }`;
+        } else if (fr.outland) {
+          porque = 'Hunts de Outland não dão Fragmento de Ovo Shiny.';
+        } else {
+          porque = `Fragmento só cai em hunts de Nv ${nvTxt(fr.nivelMin)}+ (Unova em diante). Esta é Nv ${nvTxt(h.nivel)}.`;
+        }
+        blocoFrag = `
+          <div style="${CARD}">
+            <b>🥚 Fragmento de Ovo Shiny</b><br>
+            <small style="color:${COR.dim}">${porque}<br>${posse}</small>
+          </div>`;
+      }
+
+      // ── Chances por período ──
+      const horizontes = [...new Set([...HORIZONTES, simHoras])].sort((a, b) => a - b);
+      const linhasT = horizontes
+        .map((t) => {
+          const destaque = t === simHoras && !HORIZONTES.includes(t) ? 'background:#a855f722;' : '';
+          return `<tr style="${destaque}border-top:1px solid #ffffff10">
+            <td style="padding:3px 6px">${rotHoras(t)} <small style="color:${COR.dim}">(${fmt(kph * t)} abates)</small></td>
+            <td style="${td}">${pctTxt(1 - Math.exp(-lambdaVer * t))}</td>
+            <td style="${td}">${pctTxt(1 - Math.exp(-lambdaCap * t))}</td>
+            <td style="${td}">${lambdaFrag > 0 ? (lambdaFrag * t).toLocaleString('pt-BR', { maximumFractionDigits: 2 }) : '—'}</td>
+            <td style="${td}">${lambdaFrag > 0 ? pctTxt(pAoMenos(1, lambdaFrag * t)) : '—'}</td>
+            <td style="${td}">${lambdaFrag > 0 && fr ? pctTxt(pAoMenos(fr.falta, lambdaFrag * t)) : '—'}</td>
+          </tr>`;
+        })
+        .join('');
+      const tempos = (k, lambda) =>
+        lambda > 0
+          ? `média <b>${tempoTxt(k / lambda)}</b> · 50% de chance em ${tempoTxt(horasParaChance(k, lambda, 0.5))} · 90% em ${tempoTxt(horasParaChance(k, lambda, 0.9))}`
+          : '<span style="color:' + COR.dim + '">não acontece nesta hunt</span>';
+      const blocoTempo = `
+        <div style="${CARD}">
+          <b>⏳ Chances caçando sem parar nesta hunt</b>
+          <table style="width:100%;border-collapse:collapse;margin-top:6px">
+            <thead><tr>
+              <th style="${th};text-align:left">Período</th>
+              <th style="${th}" title="Chance de aparecer pelo menos 1 shiny (arremessando em todos)">Ver ≥1 shiny</th>
+              <th style="${th}" title="Chance de capturar pelo menos 1 shiny">Capturar ≥1 shiny</th>
+              <th style="${th}" title="Fragmentos esperados (média)">Fragmentos (média)</th>
+              <th style="${th}">≥1 fragmento</th>
+              <th style="${th}" title="Chance de juntar os fragmentos que faltam para o próximo Ovo Shiny">Completar o ovo</th>
+            </tr></thead>
+            <tbody>${linhasT}</tbody>
+          </table>
+          <div style="margin-top:6px;line-height:1.6">
+            ✨ Capturar 1 shiny: ${tempos(1, lambdaCap)}<br>
+            🥚 Próximo Ovo Shiny (${fr ? fr.falta : '?'} fragmento${fr?.falta === 1 ? '' : 's'}): ${fr ? tempos(fr.falta, lambdaFrag) : '—'}
+          </div>
+        </div>`;
+
+      // ── Melhores hunts liberadas ──
+      const corR = (x) => (x >= 1 ? '#ff5d5d' : x >= 0.5 ? '#ffb74d' : '#7ee08a');
+      const btnSim = (slug) =>
+        slug === h.slug
+          ? '<small style="color:#d8b4fe">◀</small>'
+          : `<button data-sim-slug="${esc(slug)}" style="border:0;border-radius:5px;padding:1px 8px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Simular esta hunt aqui em cima">ver</button>`;
+      const topFrag = lista
+        .map((x) => ({ x, fh: chanceFrag(huntPorSlug(x.slug)) * x.kph }))
+        .filter((o) => o.fh > 0)
+        .sort((a, b) => b.fh - a.fh)
+        .slice(0, 8);
+      const topSh = lista
+        .filter((x) => x.shinyh > 0)
+        .slice()
+        .sort((a, b) => b.shinyh - a.shinyh)
+        .slice(0, 8);
+      const tabTop = (rot, linhas, val) =>
+        `<div style="flex:1;min-width:260px"><b>${rot}</b>
+          <table style="width:100%;border-collapse:collapse;margin-top:4px">${
+            linhas.length
+              ? linhas.join('')
+              : `<tr><td style="padding:3px 6px;color:${COR.dim}">${val}</td></tr>`
+          }</table></div>`;
+      const linhaTop = (x, txt) =>
+        `<tr style="border-top:1px solid #ffffff10"><td style="padding:3px 6px">${esc(x.nome)} <small style="color:${COR.dim}">Nv ${nvTxt(x.nivel)}</small></td><td style="${td}">${txt}</td><td style="${td};color:${corR(x.risco)}"><small>${Math.round(x.risco * 100)}%</small></td><td style="${td}">${btnSim(x.slug)}</td></tr>`;
+      const falta = fr?.falta || 10;
+      const blocoTop = `
+        <div style="${CARD};display:flex;flex-wrap:wrap;gap:10px 18px">
+          ${tabTop('🥚 Mais fragmentos (suas hunts liberadas)', topFrag.map((o) => linhaTop(o.x, `ovo em ${tempoTxt(falta / o.fh)}`)), `Nenhuma hunt liberada dá fragmento ainda (precisa de hunt Nv ${nvTxt(fr?.nivelMin || 5000)}+).`)}
+          ${tabTop('✨ Mais shiny capturado (suas hunts liberadas)', topSh.map((x) => linhaTop(x, `1 a cada ${tempoTxt(1 / x.shinyh)}`)), temBola ? 'Nenhuma hunt liberada com shiny.' : 'Sem pokébola: não sai shiny.')}
+        </div>`;
+
+      const nota = `
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px">
+          São médias e probabilidades: a sorte varia muito (dá para passar do tempo de 90% sem nada). Supõe caçar sem parar,
+          um arremesso em cada selvagem derrubado e o fragmento sorteado a cada selvagem derrotado, como o jogo mostra na bancada do Ovo Shiny.
+          Não conta o Prey de captura nem um possível bônus de loot no fragmento. A extensão só calcula: não muda nada no jogo.
+        </div>`;
+      return topo + cab + blocoShiny + blocoBolas + blocoFrag + blocoTempo + blocoTop + nota;
+    }
+
+    // Uma bola por selvagem derrubado (auto-ball). Para cada bola: chance média de fechar num shiny desta hunt,
+    // shinies capturados por hora, ouro gasto por hora em bolas e ouro gasto por shiny capturado.
+    function htmlBolas(ctx, h, r) {
+      const B = bolasDaHunt(ctx, h, r);
+      if (!B) return '';
+      const { linhas, barata, atual, maisShiny } = B;
+      const td = 'text-align:right;padding:3px 6px;white-space:nowrap';
+      const th = 'text-align:right;padding:3px 6px;font-weight:600;color:' + COR.dim;
+      const ouroHunt = Number(r.ouroh) || 0;
+      const sh = ctx.shiny;
+      return htmlBolasTabela({ linhas, barata, atual, maisShiny, td, th, ouroHunt, sh });
+    }
+    function bolasDaHunt(ctx, h, r) {
+      const W = ctx.W;
+      const sh = ctx.shiny;
+      const kph = r.kph;
+      const bolas = (W.catalogoBolas || []).filter((b) => Number(b.catchRate) > 0);
+      if (!bolas.length || !(kph > 0)) return null;
+      const totPts = h.especies.reduce((s, e) => s + (e.pontos || 0), 0) || 1;
+      const esp = h.especies
+        .map((se) => ({ s: CAT.esp.get(se.pokeId), parte: (se.pontos || 0) / totPts, temSh: sh.tem(se.pokeId) }))
+        .filter((x) => x.s);
+      const medidas = RAST.hunts[h.slug]?.bolas || {};
+      const tem = (b) => Number(D.estado?.balls?.[b.id]) || 0;
+      const linhas = bolas
+        .map((b) => {
+          const cr = Number(b.catchRate) || 1;
+          let shK = 0; // shiny capturado por abate
+          let capMedia = 0; // chance média de fechar (qualquer selvagem), para comparar com o medido
+          for (const x of esp) {
+            const p = Math.min(1, chanceDeCaptura(W, x.s, cr) * sh.boostCap);
+            capMedia += p * x.parte;
+            if (x.temSh) shK += sh.chance * x.parte * p;
+          }
+          const preco = b.compravel && Number(b.priceGold) > 0 ? Number(b.priceGold) : 0;
+          const shH = shK * kph;
+          const ouroH = preco * kph;
+          const m = medidas[b.id];
+          return { b, preco, shH, ouroH, porShiny: shH > 0 && preco ? ouroH / shH : Infinity, capMedia, m, tem: tem(b) };
+        })
+        .filter((x) => x.preco > 0 || x.tem > 0 || x.m)
+        .sort((a, z) => a.porShiny - z.porShiny || z.shH - a.shH);
+      if (!linhas.length) return null;
+      const compraveis = linhas.filter((x) => x.preco > 0 && x.shH > 0);
+      const barata = compraveis[0];
+      const atual = sh.bola ? linhas.find((x) => x.b.id === sh.bola.id) : null;
+      const maisShiny = compraveis.slice().sort((a, z) => z.shH - a.shH)[0];
+      return { linhas, barata, atual, maisShiny };
+    }
+    function htmlBolasTabela({ linhas, barata, atual, maisShiny, td, th, ouroHunt, sh }) {
+      const corpo = linhas
+        .map((x) => {
+          const ehAtual = atual && x.b.id === atual.b.id;
+          const pctOuro = ouroHunt > 0 && x.ouroH > 0 ? ` <small style="color:${x.ouroH > ouroHunt ? '#ff8a8a' : COR.dim}">(${Math.round((x.ouroH / ouroHunt) * 100)}% do ouro/h)</small>` : '';
+          const med = x.m && x.m[0] >= 20 ? `<br><small style="color:#d8b4fe" title="Medido nesta hunt: ${x.m[1]} de ${x.m[0]} arremessos fecharam">● ${pctTxt(x.m[1] / x.m[0])} medido</small>` : '';
+          return `<tr style="${ehAtual ? 'background:#a855f733;' : ''}border-top:1px solid #ffffff10">
+            <td style="padding:3px 6px">${esc(x.b.nome)}${ehAtual ? ' <span style="color:#d8b4fe">◀ sua</span>' : ''}${x === barata ? ' <span style="color:#7ee08a">mais barato</span>' : ''}${x === maisShiny && x !== barata ? ' <span style="color:#fcd34d">mais shiny</span>' : ''}<br><small style="color:${COR.dim}">${x.preco ? fmt(x.preco) + ' de ouro' : 'não vende por ouro'} · você tem ${fmt(x.tem)}</small></td>
+            <td style="${td}" title="Chance média de a bola fechar num selvagem desta hunt (modelo)">${pctTxt(x.capMedia)}${med}</td>
+            <td style="${td}">${x.shH > 0 ? `1 a cada ${tempoTxt(1 / x.shH)}` : '—'}</td>
+            <td style="${td}">${x.ouroH > 0 ? fmt(x.ouroH) + pctOuro : '—'}</td>
+            <td style="${td}${x === barata ? ';font-weight:700;color:#7ee08a' : ''}">${Number.isFinite(x.porShiny) ? fmt(x.porShiny) : '—'}</td>
+          </tr>`;
+        })
+        .join('');
+      let veredito = '';
+      if (barata && atual && atual.b.id !== barata.b.id && Number.isFinite(atual.porShiny)) {
+        veredito = `Trocar <b>${esc(atual.b.nome)}</b> por <b>${esc(barata.b.nome)}</b> gasta ${Math.round((1 - barata.porShiny / atual.porShiny) * 100)}% menos ouro por shiny${
+          barata.shH < atual.shH ? `, mas o shiny demora mais (${tempoTxt(1 / barata.shH)} em vez de ${tempoTxt(1 / atual.shH)})` : ' e ainda sai mais rápido'
+        }.`;
+      } else if (barata && atual && atual.b.id === barata.b.id) {
+        veredito = `A sua <b>${esc(atual.b.nome)}</b> já é a que gasta menos ouro por shiny nesta hunt.`;
+      }
+      if (maisShiny && barata && maisShiny !== barata) {
+        veredito += ` Para o shiny sair mais rápido: <b>${esc(maisShiny.b.nome)}</b> (1 a cada ${tempoTxt(1 / maisShiny.shH)}, ${fmt(maisShiny.porShiny)} de ouro por shiny).`;
+      }
+      return `
+        <div style="${CARD}">
+          <b>🎯 Qual bola usar nesta hunt</b>${sh.boostCap > 1 ? ' <small style="color:#7ee08a">(com Capture Boost)</small>' : ''}
+          ${veredito ? `<div style="margin:4px 0">${veredito}</div>` : ''}
+          <table style="width:100%;border-collapse:collapse;margin-top:4px">
+            <thead><tr><th style="${th};text-align:left">Bola</th><th style="${th}">Fecha (média)</th><th style="${th}">Shiny capturado</th><th style="${th}" title="Uma bola por selvagem derrubado">Ouro/h em bolas</th><th style="${th}">Ouro por shiny</th></tr></thead>
+            <tbody>${corpo}</tbody>
+          </table>
+          <small style="color:${COR.dim}">Conta uma bola em cada selvagem derrubado, ao preço do Market. Não desconta o que você ganha com as capturas comuns (pokémon que vão para a conta). ● medido = arremessos reais desta hunt (a partir de 20).</small>
+        </div>`;
+    }
+
+    // ── 📦 Aba Medido: o que aconteceu de verdade, por hunt ──
+    let pedindoNomes = false;
+    const fmtEsp = (x) => (x < 0.01 ? x.toLocaleString('pt-BR', { maximumSignificantDigits: 2 }) : x.toLocaleString('pt-BR', { maximumFractionDigits: 2 }));
+    function htmlMedido(lista, ctx) {
+      const hunts = Object.entries(RAST.hunts)
+        .filter(([, H]) => H.abates > 0 || H.capt > 0)
+        .sort((a, b) => b[1].abates - a[1].abates);
+      const desde = new Date(RAST.desde).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const ovo = CAT?.mods?.ovo;
+      const FRAG = ovo?.FRAGMENTO_OVO_SHINY_ID ?? 70017;
+      const td = 'text-align:right;padding:3px 6px;white-space:nowrap';
+      const th = 'text-align:right;padding:3px 6px;font-weight:600;color:' + COR.dim;
+      const nomeBola = (id) => (ctx.W.catalogoBolas || []).find((b) => String(b.id) === String(id))?.nome || `bola ${id}`;
+      const nomeItem = (H, id) => H.nomes[id] || ITENS_NPC?.get(Number(id))?.name || `item ${id}`;
+      if (!ITENS_NPC && !pedindoNomes) {
+        pedindoNomes = true; // nomes dos itens (o mesmo arquivo público que a Auto compra usa)
+        itensNpc().then(() => statsVista === 'medido' && desenharStats()).catch(() => null);
+      }
+      const topo = `
+        <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14;color:${COR.dim}">
+          <span>Contando desde <b style="color:${COR.txt}">${desde}</b>, só enquanto o jogo fica aberto com a extensão.</span>
+          <span style="flex:1"></span>
+          <button data-rast-zerar style="border:0;border-radius:5px;padding:2px 10px;cursor:pointer;background:${COR.off};color:${COR.txt}">zerar contagem</button>
+        </div>`;
+      if (!hunts.length) return topo + `<div style="padding:16px">Ainda nada contado. Deixe o jogo caçando com a extensão ligada e volte aqui.</div>`;
+
+      // ✨ shiny: real × esperado
+      const shTot = hunts.reduce((s, [, H]) => s + H.shinyCapt, 0);
+      let esperado = 0;
+      for (const [slug, H] of hunts) {
+        const h = huntPorSlug(slug);
+        const rr = h ? lista.find((x) => x.slug === slug) || avaliar(ctx, h) : null;
+        if (rr && rr.kph > 0) esperado += H.abates * (rr.shinyh / rr.kph);
+      }
+      let sorte = '';
+      if (esperado > 0) {
+        const pMenos = shTot === 0 ? Math.exp(-esperado) : 1 - pAoMenos(shTot, esperado); // P(ter tido menos que você)
+        const pMais = pAoMenos(shTot + 1, esperado); // P(ter tido mais que você)
+        sorte =
+          shTot === 0
+            ? `Com ${fmtEsp(esperado)} shiny esperado, <b>${pctTxt(Math.exp(-esperado))}</b> dos jogadores também estariam com 0. ${esperado < 1 ? 'Normal: ainda é cedo.' : 'Azar acima da média, mas acontece.'}`
+            : `Esperado: ${fmtEsp(esperado)}. Você foi mais sortudo que <b>${pctTxt(pMenos)}</b> dos jogadores e só <b>${pctTxt(pMais)}</b> teriam mais.`;
+      }
+      const ultimos = RAST.shinies
+        .slice(-8)
+        .reverse()
+        .map((s) => `<li>${esc(s.nome)}${s.nivel ? ` Nv ${s.nivel}` : ''} <small style="color:${COR.dim}">· ${esc(huntPorSlug(s.slug)?.nome || s.slug)} · ${new Date(s.ts).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</small></li>`)
+        .join('');
+      const fugas = hunts.reduce((s, [, H]) => s + H.fugiuShiny, 0);
+      const blocoShiny = `
+        <div style="${CARD}">
+          <b>✨ Seus shinies</b> · capturados: <b>${shTot}</b>${RAST.fugaInformada ? ` · fugiram: <b>${fugas}</b>` : ''}<br>
+          <small style="color:${COR.dim}">${sorte || 'Sem pokébola ou sem dados das hunts para calcular o esperado.'}${
+            RAST.fugaInformada ? '' : ' O jogo não informa quando um shiny foge (o brilho só aparece se a bola fecha), então só dá para contar os capturados.'
+          }</small>
+          ${ultimos ? `<ul style="margin:6px 0 0 18px;padding:0">${ultimos}</ul>` : ''}
+        </div>`;
+
+      // por hunt: abates, capturas, bolas e drops
+      const blocos = hunts
+        .slice(0, 12)
+        .map(([slug, H]) => {
+          const h = huntPorSlug(slug);
+          const nome = h?.nome || (slug === 'safari' ? 'Safari' : slug);
+          const bolas = Object.entries(H.bolas)
+            .map(([id, [n, ok]]) => `${esc(nomeBola(id))}: ${ok}/${n} (${pctTxt(n ? ok / n : 0)})`)
+            .join(' · ');
+          const chanceJogo = h ? chanceFrag(h) : 0;
+          const drops = Object.entries(H.drops)
+            .sort((a, b) => b[1] - a[1])
+            .map(([id, q]) => {
+              const ehFrag = String(id) === String(FRAG);
+              const pk = q / Math.max(1, H.abates);
+              const cmp = ehFrag && chanceJogo > 0 ? ` <small style="color:${COR.dim}">· jogo diz ${umEmTxt(chanceJogo)}</small>` : '';
+              return `<tr style="border-top:1px solid #ffffff10${ehFrag ? ';background:#a855f722' : ''}"><td style="padding:3px 6px">${ehFrag ? '🥚 ' : ''}${esc(nomeItem(H, id))}</td><td style="${td}">${fmt(q)}</td><td style="${td}">${umEmTxt(pk)}${cmp}</td></tr>`;
+            })
+            .join('');
+          const fragFalta =
+            chanceJogo > 0 && !(H.drops[FRAG] > 0)
+              ? `<tr style="border-top:1px solid #ffffff10"><td style="padding:3px 6px">🥚 ${esc(ITENS_NPC?.get(FRAG)?.name || 'Shiny Egg Fragment')}</td><td style="${td}">0</td><td style="${td}"><small style="color:${COR.dim}">jogo diz ${umEmTxt(chanceJogo)} · em ${fmt(H.abates)} abates o esperado era ${(chanceJogo * H.abates).toLocaleString('pt-BR', { maximumFractionDigits: 2 })}</small></td></tr>`
+              : '';
+          return `
+            <div style="${CARD}">
+              <b>${esc(nome)}</b>${h ? ` <small style="color:${COR.dim}">Nv ${nvTxt(h.nivel)}</small>` : ''} · ${fmt(H.abates)} abates · ${fmt(H.capt)} capturas${H.shinyCapt ? ` · <b style="color:#fcd34d">✨ ${H.shinyCapt}</b>` : ''}${H.fugiu ? ` · ${fmt(H.fugiu)} fugiram` : ''}
+              ${bolas ? `<br><small style="color:${COR.dim}">Bolas que fecharam: ${bolas}</small>` : ''}
+              ${drops || fragFalta ? `<table style="width:100%;border-collapse:collapse;margin-top:6px"><thead><tr><th style="${th};text-align:left">Drop</th><th style="${th}">Qtd</th><th style="${th}">Medido por abate</th></tr></thead><tbody>${fragFalta}${drops}</tbody></table>` : `<br><small style="color:${COR.dim}">nenhum drop contado</small>`}
+            </div>`;
+        })
+        .join('');
+      const nota = `<div style="padding:6px 10px;color:${COR.dim};font-size:11px">Contado a partir dos eventos de batalha que o jogo já manda para a página (abate com drops, arremesso, captura, fuga). Poucos abates dão números instáveis: para itens raros, só confie depois de bem mais abates do que o "1 em N". Fica salvo neste navegador.</div>`;
+      return topo + blocoShiny + blocos + nota;
+    }
+
+    // ── 💸 etapa 2: evoluir, refinar e TM Elemental (Z-Move), com as regras públicas do jogo ──
+    // Evolução: nível mínimo + 1 pedra do tipo (shared/evolucoes-ramificadas). Refino: +1 no status base por
+    // degrau, pago em pedras (shared/refino-stats e refino-pedras). TM: Z-Move de poder 2800 (shared/tm-elemental),
+    // fabricado com peças de Boss. O pokémon é recalculado pela fórmula do jogo e testado nas suas hunts.
+    function simularPk(p, patch = {}, hunts = null) {
+      const f = { ...p, ...patch };
+      const pk = pkPelaFormula(f);
+      if (!pk) return null;
+      pk.id = p.id;
+      pk.tmElemental = f.tmElemental ?? null;
+      pk.tmFisico = f.tmFisico ?? null;
+      pk.tmAoe = f.tmAoe ?? null;
+      const ctx = contexto(pk);
+      if (!ctx) return null;
+      if (!hunts) return melhorHuntDo(ctx);
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      let m = null;
+      for (const h of hunts) {
+        const r = avaliar(ctx, h);
+        if (!r || r.risco * 100 > CONFIG.riscoMaxPct) continue;
+        if (!m || r[chave] > m[chave]) m = r;
+      }
+      return m;
+    }
+    const ROT_STAT = { hp: 'HP', atk: 'Ataque', def: 'Defesa', spAtk: 'Ataque Esp.', spDef: 'Defesa Esp.' };
+    let CACHE_MELHORIAS = { k: null, em: 0, r: [] };
+    function melhorias() {
+      const E = D.estado;
+      const W = D.welcome;
+      if (!E || !W || !CAT) return [];
+      const M = CAT.mods;
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      const itens = E.items || {};
+      const k = `${chave}:${E.level}:${E.activeId}:${(E.pokemons || []).length}:${Object.values(itens).reduce((s, v) => s + (Number(v) || 0), 0)}:${ITENS_NPC ? 1 : 0}`;
+      if (CACHE_MELHORIAS.k === k && Date.now() - CACHE_MELHORIAS.em < 120_000) return CACHE_MELHORIAS.r;
+      const out = [];
+      const precoItem = (id) => Number(ITENS_NPC?.get(Number(id))?.npcPrice) || 0;
+      const nomeItemId = (id, alt) => ITENS_NPC?.get(Number(id))?.name || alt;
+      const buscar = (id) => CAT.esp.get(Number(id)) || null;
+      const ativo = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const refAtivo = ativo ? simularPk(ativo) : null;
+
+      // 🧬 Evoluir: o ativo e os 6 que mais rendem no seu time
+      const time = avaliarTime();
+      const cand = [ativo, ...(time?.lista || []).slice(0, 6).map((x) => x.pk)].filter(Boolean);
+      const vistos = new Set();
+      for (const p of cand) {
+        if (vistos.has(p.id)) continue;
+        vistos.add(p.id);
+        const esp = buscar(p.speciesId);
+        if (!esp || !esp.evolvesToId || M.outl?.isOutlandPokeId?.(p.speciesId) || !M.evoRam?.destinosDeEvolucao) continue;
+        let destinos = [];
+        try {
+          destinos = M.evoRam.destinosDeEvolucao(esp, buscar).filter((d) => d.temArte);
+        } catch {}
+        if (!destinos.length) continue;
+        const antes = p.id === E.activeId ? refAtivo : simularPk(p);
+        if (!antes) continue;
+        const ref = Math.max(antes[chave], p.id === E.activeId ? 0 : refAtivo?.[chave] || 0);
+        for (const d of destinos) {
+          const tipo = M.evoRam.tipoDaPedraDeEvolucao?.(esp, d.especie) || esp.type1;
+          const pedra = p.shiny ? (W.shinyStone?.pedras || []).find((x) => x.tipo === tipo) : W.pedrasEvolucao?.[tipo] || W.pedrasEvolucao?.NORMAL;
+          if (!pedra?.itemId) continue;
+          if (p.shiny && W.shinyLooks && !(W.shinyLooks[d.pokeId] != null || W.shinyLooks[d.pokeId % 1000] != null)) continue; // o jogo trava shiny sem forma shiny
+          const depois = simularPk(p, { speciesId: d.pokeId });
+          if (!depois) continue;
+          const g = depois[chave] - ref;
+          if (!(g > 0)) continue;
+          const nomePedra = pedra.nome || nomeItemId(pedra.itemId, `pedra ${tipo}`);
+          const tem = Number(itens[pedra.itemId]) || 0;
+          const faltaNv = (Number(p.level) || 1) < (Number(d.nivel) || 0);
+          out.push({
+            tipo: 'evoluir',
+            ic: '🧬',
+            titulo: `Evoluir ${p.nome} Nv ${p.level} → ${d.especie.name}`,
+            det: `+${fmt(g)} ${chave === 'ouroh' ? 'ouro' : 'xp'}/h em ${depois.nome}${p.id === E.activeId ? '' : ' (passando a usar ele como ativo)'} · gasta 1 ${nomePedra} (você tem ${fmt(tem)})${
+              faltaNv ? ` · precisa chegar no Nv ${fmt(d.nivel)}` : ''
+            }`,
+            custo: tem > 0 || !p.shiny ? precoItem(pedra.itemId) : 0,
+            ganhoH: g,
+            futuro: faltaNv,
+            semRecurso: tem < 1,
+          });
+        }
+      }
+
+      // 💠 Refino do ativo: o próximo degrau de cada status (pago em pedras)
+      if (ativo && refAtivo && M.refSt?.custoDoRefino && M.refPd?.pedrasRefinoResolvidas) {
+        const esp = buscar(ativo.speciesId);
+        let pedras = [];
+        try {
+          pedras = M.refPd.pedrasRefinoResolvidas(esp, W.pedrasEvolucao || {});
+        } catch {}
+        if (pedras.length) {
+          const saldo = M.refPd.saldoPedrasRefino ? M.refPd.saldoPedrasRefino(itens, pedras) : 0;
+          const precos = pedras.map((x) => precoItem(x.itemId)).filter((x) => x > 0);
+          const precoPedra = precos.length ? Math.min(...precos) : 0;
+          const nomes = pedras.map((x) => x.nome || nomeItemId(x.itemId, 'pedra')).join(' / ');
+          const bonus = M.refSt.normalizarRefino ? M.refSt.normalizarRefino(ativo.refino) : { ...(ativo.refino || {}) };
+          for (const stat of M.refSt.STATS_REFINAVEIS || []) {
+            const n = Number(bonus[stat]) || 0;
+            if (M.refSt.refinoNoTeto?.(n)) continue;
+            const custoPedras = M.refSt.custoDoRefino(n);
+            const depois = simularPk(ativo, { refino: { ...bonus, [stat]: n + 1 } });
+            if (!depois) continue;
+            const g = depois[chave] - refAtivo[chave];
+            if (!(g > 0)) continue;
+            out.push({
+              tipo: 'refino',
+              ic: '💠',
+              titulo: `Refinar ${ROT_STAT[stat] || stat} do ${ativo.nome} (+${n} → +${n + 1})`,
+              det: `+${fmt(g)} ${chave === 'ouroh' ? 'ouro' : 'xp'}/h · gasta ${fmt(custoPedras)} pedras (${nomes}); você tem ${fmt(saldo)}${precoPedra ? ` · valor no NPC ~${fmt(custoPedras * precoPedra)}` : ''}`,
+              custo: custoPedras * precoPedra,
+              ganhoH: g,
+              semRecurso: saldo < custoPedras,
+            });
+          }
+        }
+      }
+
+      // ⚡ TM Elemental (Z-Move) no ativo que ainda não tem: o melhor tipo nas suas 15 melhores hunts
+      if (ativo && !ativo.tmElemental && M.tmEl?.golpeTmElemental && refAtivo) {
+        const cfgTm = W.tmResearcher || {};
+        const pecaId = cfgTm.pieceElemental ?? 59194;
+        const pecas = Number(itens[pecaId]) || 0;
+        const custoPecas = Number(cfgTm.custoElemental) || 10;
+        const hs = (ranking() || []).slice(0, 15).map((r) => huntPorSlug(r.slug)).filter(Boolean);
+        const fisico = (Number(ativo.stats?.atk) || 0) > (Number(ativo.stats?.spAtk) || 0);
+        const antes = simularPk(ativo, {}, hs);
+        let melhor = null;
+        if (antes) {
+          for (const tipo of TIPOS_ATQ) {
+            const depois = simularPk(ativo, { tmElemental: tipo, tmFisico: fisico }, hs);
+            if (depois && (!melhor || depois[chave] > melhor.r[chave])) melhor = { tipo, r: depois };
+          }
+        }
+        if (melhor && melhor.r[chave] > antes[chave]) {
+          const g = melhor.r[chave] - antes[chave];
+          out.push({
+            tipo: 'tm',
+            ic: '⚡',
+            titulo: `TM Elemental ${melhor.tipo} (${fisico ? 'físico' : 'especial'}) no ${ativo.nome}`,
+            det: `+${fmt(g)} ${chave === 'ouroh' ? 'ouro' : 'xp'}/h em ${melhor.r.nome} (${Math.round((g / Math.max(1, antes[chave])) * 100)}% a mais) · ${custoPecas} peças de Boss (você tem ${fmt(pecas)})`,
+            custo: 0,
+            ganhoH: g,
+            semRecurso: pecas < custoPecas,
+            recurso: true,
+          });
+        }
+      }
+      CACHE_MELHORIAS = { k, em: Date.now(), r: out };
+      return out;
+    }
+
+    // ── 💠 Plano de refino: em qual status pôr as pedras, para qualquer pokémon seu ──
+    // Refino: +1 no status base por degrau; o degrau n custa 500·(3n²+3n+1) pedras (shared/refino-stats), pagas com as
+    // pedras dos tipos da espécie (shared/refino-pedras). Cada opção é recalculada pela fórmula do jogo nas suas hunts.
+    function pedrasRefinoDe(esp) {
+      const M = CAT?.mods;
+      const itens = D.estado?.items || {};
+      let pedras = [];
+      try {
+        pedras = M.refPd.pedrasRefinoResolvidas(esp, D.welcome?.pedrasEvolucao || {}) || [];
+      } catch {}
+      const saldo = pedras.length && M.refPd.saldoPedrasRefino ? Number(M.refPd.saldoPedrasRefino(itens, pedras)) || 0 : 0;
+      const precos = pedras.map((x) => Number(ITENS_NPC?.get(Number(x.itemId))?.npcPrice) || 0).filter((x) => x > 0);
+      const nomes = pedras.map((x) => x.nome || ITENS_NPC?.get(Number(x.itemId))?.name || 'pedra').join(' / ');
+      return { pedras, saldo, preco: precos.length ? Math.min(...precos) : 0, nomes };
+    }
+    const CAMPO_BASE_REF = { hp: 'baseHp', atk: 'baseAtk', def: 'baseDef', spAtk: 'baseSpAtk', spDef: 'baseSpDef' };
+    const PASSOS_REF = [1, 3, 5, 10];
+    let refPkId = lerPref('refPk', null);
+    let CACHE_REF = { k: null, em: 0, r: null };
+    function nomePk(p) {
+      return p?.nome || CAT?.esp.get(Number(p?.speciesId))?.name || `#${p?.speciesId}`;
+    }
+    function planoRefino() {
+      const E = D.estado;
+      const W = D.welcome;
+      if (!E || !W || !CAT) return null;
+      const M = CAT.mods;
+      const pks = E.pokemons || [];
+      const ativo = pks.find((p) => p.id === E.activeId);
+      const opcoes = ativo ? [ativo] : [];
+      for (const x of avaliarTime()?.lista || []) if (!opcoes.includes(x.pk)) opcoes.push(x.pk);
+      let p = refPkId != null ? pks.find((x) => String(x.id) === String(refPkId)) : null;
+      if (p && !opcoes.includes(p)) opcoes.push(p);
+      if (!p) p = ativo || opcoes[0];
+      if (!M.refSt?.custoDoRefino || !M.refPd?.pedrasRefinoResolvidas) return { opcoes, p, erro: 'Não consegui carregar as regras de refino do jogo.' };
+      if (!p) return { opcoes, p, erro: 'Nenhum pokémon para simular.' };
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      const esp = CAT.esp.get(Number(p.speciesId));
+      const PD = pedrasRefinoDe(esp);
+      const bonus = M.refSt.normalizarRefino ? M.refSt.normalizarRefino(p.refino) : { ...(p.refino || {}) };
+      const k = `${chave}:${p.id}:${p.level}:${p.speciesId}:${JSON.stringify(bonus)}:${PD.saldo}:${E.level}:${p.tmElemental || ''}:${CONFIG.riscoMaxPct}:${ITENS_NPC ? 1 : 0}`;
+      if (CACHE_REF.k === k && Date.now() - CACHE_REF.em < 120_000) return { ...CACHE_REF.r, opcoes };
+      const r = calcularRefino(p, esp, bonus, PD, chave);
+      CACHE_REF = { k, em: Date.now(), r };
+      return { ...r, opcoes };
+    }
+    function calcularRefino(p, esp, bonus, PD, chave) {
+      const E = D.estado;
+      const M = CAT.mods;
+      const pkF = pkPelaFormula(p);
+      const ctx = pkF ? contexto({ ...pkF, tmElemental: p.tmElemental ?? null, tmFisico: p.tmFisico ?? null, tmAoe: p.tmAoe ?? null }) : null;
+      if (!ctx) return { p, erro: 'Não consegui montar este pokémon pela fórmula do jogo.' };
+      // as hunts que importam para ele: as 10 que mais rendem dentro do seu risco máximo e as 5 melhores acima dele
+      // (HP/Defesa podem baixar o risco e liberar essas)
+      const avals = [];
+      for (const h of ctx.W.hunts || []) {
+        if (h.nivel > (E.level || 1) || !h.especies?.length) continue;
+        const r = avaliar(ctx, h);
+        if (r) avals.push({ h, r });
+      }
+      avals.sort((a, b) => b.r[chave] - a.r[chave]);
+      const seguras = avals.filter((x) => x.r.risco * 100 <= CONFIG.riscoMaxPct).slice(0, 10);
+      const acima = avals.filter((x) => x.r.risco * 100 > CONFIG.riscoMaxPct).slice(0, 5);
+      const hs = [...seguras, ...acima].map((x) => x.h);
+      const antes = simularPk(p, {}, hs);
+      if (!antes) return { p, erro: 'Nenhuma hunt liberada fica dentro do seu risco máximo com este pokémon.' };
+      const hAntes = hs.find((h) => h.slug === antes.slug);
+      const STATS = M.refSt.STATS_REFINAVEIS || ['hp', 'atk', 'def', 'spAtk', 'spDef'];
+      const teto = Number(M.refSt.REFINO_TETO_TECNICO) || 9999;
+      const custoPassos = (n, kk) => {
+        let s = 0;
+        for (let i = 0; i < kk; i++) s += M.refSt.custoDoRefino(n + i);
+        return s;
+      };
+      const linhas = STATS.map((stat) => {
+        const n = Number(bonus[stat]) || 0;
+        const defensivo = stat === 'hp' || stat === 'def' || stat === 'spDef';
+        const cel = PASSOS_REF.map((kk) => {
+          if (n + kk > teto) return null;
+          const patch = { refino: { ...bonus, [stat]: n + kk } };
+          const r = simularPk(p, patch, hs);
+          const rAqui = defensivo && hAntes ? simularPk(p, patch, [hAntes]) : null;
+          return {
+            kk,
+            custo: custoPassos(n, kk),
+            ganho: r ? r[chave] - antes[chave] : 0,
+            pct: r ? (r[chave] - antes[chave]) / Math.max(1, antes[chave]) : 0,
+            hunt: r && r.slug !== antes.slug ? r.nome : null,
+            riscoAqui: rAqui ? rAqui.risco : null,
+          };
+        });
+        return { stat, n, base: Number(esp?.[CAMPO_BASE_REF[stat]]) || 0, defensivo, cel };
+      });
+      // com as pedras que você tem: degrau por degrau, sempre o que mais rende por pedra
+      const aloc = { ...bonus };
+      const add = {};
+      let gasto = 0;
+      let atual = antes;
+      for (let it = 0; it < 40; it++) {
+        let best = null;
+        for (const stat of STATS) {
+          const n = Number(aloc[stat]) || 0;
+          if (n + 1 > teto) continue;
+          const c = M.refSt.custoDoRefino(n);
+          if (gasto + c > PD.saldo) continue;
+          const r = simularPk(p, { refino: { ...aloc, [stat]: n + 1 } }, hs);
+          if (!r) continue;
+          const g = r[chave] - atual[chave];
+          if (!(g > 0)) continue;
+          if (!best || g / c > best.ef) best = { stat, c, r, ef: g / c };
+        }
+        if (!best) break;
+        aloc[best.stat] = (Number(aloc[best.stat]) || 0) + 1;
+        add[best.stat] = (add[best.stat] || 0) + 1;
+        gasto += best.c;
+        atual = best.r;
+      }
+      const proxMin = Math.min(...STATS.map((s) => M.refSt.custoDoRefino(Number(bonus[s]) || 0)));
+      const nomesG = (lista) => [...new Set(lista.sort((a, b) => b.power - a.power).map((g) => g.name))].slice(0, 5);
+      const golpes = ctx.golpes.filter((g) => Number(g.power) > 0);
+      return {
+        p,
+        chave,
+        PD,
+        antes,
+        linhas,
+        plano: { add, gasto, depois: atual },
+        proxMin,
+        especiais: nomesG(golpes.filter((g) => g.category === 'SPECIAL')),
+        fisicos: nomesG(golpes.filter((g) => g.category !== 'SPECIAL')),
+        nHunts: hs.length,
+      };
+    }
+    function htmlRefino() {
+      if (!ITENS_NPC && !pedindoNomes) {
+        pedindoNomes = true; // nome e preço das pedras no NPC
+        itensNpc().then(() => statsVista === 'refino' && desenharStats()).catch(() => null);
+      }
+      const R = planoRefino();
+      if (!R) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      const E = D.estado;
+      const sel = `<select data-ref-pk style="max-width:260px;padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt}">${R.opcoes
+        .map(
+          (o) =>
+            `<option value="${esc(String(o.id))}"${o === R.p ? ' selected' : ''}>${esc(nomePk(o))} Nv ${fmt(Number(o.level) || 1)}${o.shiny ? ' ✨' : ''}${o.id === E.activeId ? ' (ativo)' : ''}</option>`
+        )
+        .join('')}</select>`;
+      const topo = `<div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14;color:${COR.dim}">
+          <label>Pokémon ${sel}</label>
+          <span>Foco: <b style="color:${COR.txt}">${CONFIG.criterio === 'ouro' ? 'Ouro' : 'XP'}</b></span>
+        </div>`;
+      if (R.erro) return `${topo}<div style="padding:12px 10px;color:${COR.dim}">${esc(R.erro)}</div>`;
+      const { PD, antes, linhas, plano, chave } = R;
+      const un = chave === 'ouroh' ? 'ouro/h' : 'xp/h';
+      const pct = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toLocaleString('pt-BR', { maximumFractionDigits: Math.abs(x) < 0.1 ? 1 : 0 })}%`;
+      const pedrasTxt = PD.pedras.length
+        ? `Pedras aceitas: <b style="color:${COR.txt}">${esc(PD.nomes)}</b> · você tem <b style="color:${COR.txt}">${fmt(PD.saldo)}</b>${PD.preco ? ` (no NPC ~${fmt(PD.preco)} cada)` : ''}`
+        : 'Não achei as pedras de refino desta espécie.';
+      const info = `<div style="${CARD}">
+          <div>Rende hoje <b>${fmt(antes[chave])} ${un}</b> em <b>${esc(antes.nome)}</b> · risco ${Math.round(antes.risco * 100)}%</div>
+          <div style="margin-top:3px;color:${COR.dim}">${pedrasTxt}</div>
+          <div style="margin-top:6px;color:${COR.dim}">
+            ${R.especiais.length ? `Golpes especiais (usam o <b style="color:${COR.txt}">Ataque Esp.</b>): ${esc(R.especiais.join(', '))}.` : 'Nenhum golpe especial.'}
+            ${R.fisicos.length ? `Golpes físicos (usam o <b style="color:${COR.txt}">Ataque</b>): ${esc(R.fisicos.join(', '))}.` : 'Nenhum golpe físico.'}
+            O ataque básico (Investida) usa o Ataque. HP, Defesa e Defesa Esp. não aumentam o dano: baixam o risco e podem liberar hunts que hoje passam do seu limite (${CONFIG.riscoMaxPct}%).
+          </div>
+        </div>`;
+      const partes = Object.entries(plano.add).map(([s, q]) => `<b>${esc(ROT_STAT[s] || s)} +${q}</b>`);
+      const ganhoPlano = plano.depois[chave] - antes[chave];
+      const rec = !PD.pedras.length
+        ? ''
+        : PD.saldo < R.proxMin
+          ? `Você tem ${fmt(PD.saldo)} pedras; o próximo degrau mais barato custa ${fmt(R.proxMin)}. Abaixo, o que cada opção daria quando você juntar.`
+          : !partes.length
+            ? 'Com as pedras que você tem, nenhum degrau aumenta o rendimento (no máximo baixa o risco: veja a tabela).'
+            : `Com as suas ${fmt(PD.saldo)} pedras: ${partes.join(', ')} → gasta ${fmt(plano.gasto)} pedras e rende <b style="color:#7ee08a">+${fmt(ganhoPlano)} ${un}</b> (${pct(ganhoPlano / Math.max(1, antes[chave]))})${
+                plano.depois.slug !== antes.slug ? ` em ${esc(plano.depois.nome)}` : ''
+              }.`;
+      const blocoRec = rec ? `<div style="${CARD}"><b>💠 Onde pôr as pedras</b><div style="margin-top:4px">${rec}</div></div>` : '';
+      const melhorCol = PASSOS_REF.map((_, i) => Math.max(0, ...linhas.map((l) => l.cel[i]?.ganho || 0)));
+      const td = 'padding:4px 6px;vertical-align:top';
+      const corpo = linhas
+        .map((l) => {
+          const cels = l.cel
+            .map((c, i) => {
+              if (!c) return `<td style="${td};text-align:right;color:${COR.dim}">teto</td>`;
+              const top = c.ganho > 0 && c.ganho >= melhorCol[i] * 0.999;
+              const g = c.ganho > 0.5
+                ? `<b style="color:${top ? '#7ee08a' : COR.txt}">+${fmt(c.ganho)}</b> <small>${pct(c.pct)}</small>`
+                : `<span style="color:${COR.dim}">—</span>`;
+              const extra = [
+                c.hunt ? `vai para ${esc(c.hunt)}` : '',
+                c.riscoAqui != null && Math.round(c.riscoAqui * 100) !== Math.round(antes.risco * 100) ? `risco ${Math.round(antes.risco * 100)}→${Math.round(c.riscoAqui * 100)}%` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              return `<td style="${td};text-align:right;white-space:nowrap">${g}<br><small style="color:${c.custo > PD.saldo ? '#fcd34d' : COR.dim}">${fmt(c.custo)} pedras</small>${extra ? `<br><small style="color:${COR.dim}">${extra}</small>` : ''}</td>`;
+            })
+            .join('');
+          return `<tr style="border-top:1px solid #ffffff10"><td style="${td}"><b>${esc(ROT_STAT[l.stat] || l.stat)}</b><br><small style="color:${COR.dim}">base ${fmt(l.base)}${l.n ? ` +${l.n}` : ''}</small></td>${cels}</tr>`;
+        })
+        .join('');
+      const tabela = `<table style="width:100%;border-collapse:collapse">
+          <thead><tr><th style="text-align:left;padding:4px 6px;color:${COR.dim}">Status</th>${PASSOS_REF.map((kk) => `<th style="text-align:right;padding:4px 6px;color:${COR.dim}">+${kk}</th>`).join('')}</tr></thead>
+          <tbody>${corpo}</tbody></table>`;
+      return `${topo}${info}${blocoRec}
+        <div style="padding:2px 10px;color:${COR.dim}">Quanto rende a mais (${un}) subindo só aquele status, e quantas pedras custa no total:</div>
+        ${tabela}
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px">
+          Regra do jogo: cada degrau dá +1 no status base; o degrau n custa 500 × (3n² + 3n + 1) pedras (500, 3.500, 9.500, 18.500…), então o +10 custa 500 mil.
+          Velocidade não refina. Calculado com a mesma fórmula do 📊, nas ${R.nHunts} hunts que mais rendem para ele (incluindo as que hoje passam do seu risco máximo); "risco" é na hunt de hoje.
+          A sugestão sobe um degrau por vez, sempre no que rende mais por pedra. A extensão só recomenda: refinar é com você, no jogo.
+        </div>`;
+    }
+
+    // ── 💸 Onde investir meu ouro? Uma lista só, do que mais rende por ouro gasto ──
+    // Junta o que a extensão já calcula: trocas grátis (hunt e pokémon ativo), compras no Mercado
+    // (mesma simulação do 💰 Vale comprar?), roletadas do Prey e a bola para shiny. Só recomenda.
+    function investimentos() {
+      const E = D.estado;
+      const lista = ranking();
+      const ctx = CACHE_RANK?.ctx;
+      if (!E || !lista || !ctx) return null;
+      const ouroFoco = CONFIG.criterio === 'ouro';
+      const chave = ouroFoco ? 'ouroh' : 'xph';
+      const base = baseDoMercado();
+      const cfg = cfgDecisao(base);
+      const H = cfg.dias * 24 * cfg.f; // horas jogadas no horizonte
+      const un = ouroFoco ? 'ouro' : 'xp';
+      const itens = [];
+
+      // 1) Grátis: ir para a melhor hunt
+      const slug = slugAtual();
+      const aqui = lista.find((x) => x.slug === slug);
+      const melhorH = lista.find((x) => x.risco * 100 <= CONFIG.riscoMaxPct) || lista[0];
+      if (melhorH && aqui && melhorH.slug !== aqui.slug && melhorH[chave] > aqui[chave] * 1.02) {
+        const g = melhorH[chave] - aqui[chave];
+        itens.push({
+          tipo: 'gratis',
+          ic: '🗺',
+          titulo: `Caçar em ${melhorH.nome}`,
+          det: `+${fmt(g)} ${un}/h (${Math.round((g / Math.max(1, aqui[chave])) * 100)}% a mais que ${aqui.nome}) · risco ${Math.round(melhorH.risco * 100)}%`,
+          custo: 0,
+          ganhoH: g,
+          ganho: g * H,
+          slugIr: melhorH.slug,
+        });
+      }
+      // 2) Grátis: trocar o pokémon ativo pelo que mais rende
+      const time = avaliarTime();
+      const topo = time?.lista?.[0];
+      const ativo = time?.lista?.find((x) => x.pk.id === E.activeId);
+      if (topo && ativo && topo.pk.id !== ativo.pk.id && topo.melhor[chave] > ativo.melhor[chave] * 1.02) {
+        const g = topo.melhor[chave] - ativo.melhor[chave];
+        itens.push({
+          tipo: 'gratis',
+          ic: '🔁',
+          titulo: `Usar ${topo.pk.nome} Nv ${topo.pk.level} como ativo`,
+          det: `+${fmt(g)} ${un}/h, caçando em ${topo.melhor.nome} (o ${ativo.pk.nome} rende ${fmt(ativo.melhor[chave])}/h no melhor lugar dele)`,
+          custo: 0,
+          ganhoH: g,
+          ganho: g * H,
+        });
+      }
+      // 3) Mercado: os anúncios em ouro que melhoram o seu ativo (simulação completa nos 8 mais promissores)
+      if (base) {
+        const cand = [];
+        for (const a of D.anuncios?.values?.() || []) {
+          if (a.moeda !== 'gold') continue;
+          const r = avaliarAnuncio(a, base);
+          if (!r || !r.usavel) continue;
+          const d0 = ouroFoco ? r.dOuro : r.dXp;
+          if (d0 > 0) cand.push({ r, pre: d0 / a.preco });
+        }
+        cand.sort((x, y) => y.pre - x.pre);
+        for (const { r } of cand.slice(0, 8)) {
+          const d = decidirCompra(r, base, cfg);
+          if (!d || d.tipo === 'nao' || d.tipo === 'gemas' || d.tipo === 'bloqueado') continue;
+          const ganho = ouroFoco ? d.ganho + r.a.preco : d.ganhoXp; // ouro: o que rende a mais antes de pagar o preço
+          if (!(ganho > 0)) continue;
+          const paga = d.tPaga != null ? `se paga em ${fmtTempo(d.tPaga)} de jogo` : d.tPagaExtra != null ? `se pagaria em ~${fmtTempo(d.tPagaExtra)}` : '';
+          itens.push({
+            tipo: 'mercado',
+            ic: '💰',
+            titulo: `Comprar ${r.pk.nome} Nv ${r.pk.level}${r.pk.potencia > 1 ? ' P' + r.pk.potencia : ''} por ${fmt(r.a.preco)}`,
+            det: `${ouroFoco ? `+${fmt(r.dOuro)} ouro/h` : `+${fmt(r.dXp)} xp/h`} em ${r.melhor.nome}${paga ? ' · ' + paga : ''}${d.tipo === 'sem-ouro' ? ' · você ainda não tem o ouro' : d.tCompra > 0 ? ` · dá para comprar em ~${fmtTempo(d.tCompra)}` : ''}`,
+            custo: r.a.preco,
+            ganho,
+            semOuro: d.tipo === 'sem-ouro',
+          });
+        }
+      }
+      // 4) Prey: roletadas de espécie/bônus/estrelas que valem até o fim do Prey de hoje
+      const prey = analisarPrey();
+      for (const c of prey?.cartelas || []) {
+        for (const r of c.roletas || []) {
+          if (r.imprevisivel || !(r.delta > 0) || !(r.custo > 0)) continue;
+          const ganho = Math.max(0, r.ganhoTotal);
+          if (!(ganho > 0)) continue;
+          itens.push({
+            tipo: 'prey',
+            ic: '★',
+            titulo: `Roletar ${r.nome} da cartela ${c.i + 1} do Prey`,
+            det: `na média +${fmt(r.delta)} ${un}/h até o fim do Prey de hoje (${fmtTempo(prey.horasRest)}) · pode piorar: é sorteio`,
+            custo: r.custo,
+            ganho,
+          });
+        }
+      }
+      // 5) Evoluir, refinar (custo = valor das pedras no NPC) e TM Elemental (peças de Boss, fica à parte)
+      const recursos = [];
+      let melh = [];
+      try {
+        melh = melhorias();
+      } catch (e) {
+        log('melhorias falharam', e);
+      }
+      for (const m of melh) {
+        const it = { ...m, ganho: m.ganhoH * H };
+        if (it.recurso) recursos.push(it);
+        else itens.push(it);
+      }
+      // ordena: o que dá para fazer já antes do resto; grátis primeiro; depois por retorno.
+      // Ouro: lucro líquido; XP: xp a mais por 1 mi gasto.
+      for (const it of itens) {
+        it.liquido = ouroFoco ? it.ganho - it.custo : null;
+        it.porMi = it.custo > 0 ? (it.ganho / it.custo) * 1e6 : Infinity;
+        it.vale = ouroFoco ? it.liquido > 0 : it.ganho > 0;
+      }
+      const depois = (it) => (it.futuro ? 2 : 0) + (it.semRecurso ? 1 : 0);
+      itens.sort((a, b) => depois(a) - depois(b) || (b.custo === 0) - (a.custo === 0) || (ouroFoco ? b.liquido - a.liquido : b.porMi - a.porMi));
+      recursos.sort((a, b) => depois(a) - depois(b) || b.ganho - a.ganho);
+
+      // 5) Shiny: a bola que gasta menos ouro por shiny na sua hunt (outra moeda de retorno, fica à parte)
+      let shiny = null;
+      const hAqui = huntPorSlug(slug);
+      if (ctx.shiny && hAqui && aqui) {
+        const B = bolasDaHunt(ctx, hAqui, aqui);
+        if (B?.barata && B.atual && B.barata.b.id !== B.atual.b.id && Number.isFinite(B.atual.porShiny)) {
+          shiny = { de: B.atual, para: B.barata, eco: 1 - B.barata.porShiny / B.atual.porShiny, mais: B.maisShiny };
+        } else if (B?.barata) shiny = { ok: B.barata, mais: B.maisShiny };
+      }
+      return { itens, recursos, cfg, H, un, ouroFoco, shiny, temAnuncios: (D.anuncios?.size || 0) > 0, ouroTem: Number(E.gold) || 0 };
+    }
+    function htmlInvestir() {
+      const I = investimentos();
+      if (!I) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      const { itens, cfg, un, ouroFoco } = I;
+      if (!ITENS_NPC && !pedindoNomes) {
+        pedindoNomes = true; // preço das pedras no NPC (o mesmo arquivo público que a Auto compra usa)
+        itensNpc().then(() => statsVista === 'investir' && desenharStats()).catch(() => null);
+      }
+      const inp = `padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt};text-align:right`;
+      const topo = `
+        <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14;color:${COR.dim}">
+          <span>Foco: <b style="color:${COR.txt}">${ouroFoco ? 'Ouro' : 'XP'}</b> (troque no topo do painel)</span>
+          <label title="Até quando somar o ganho (o mesmo do 💰 Vale comprar?)">Horizonte <input data-inv-num="mkHorizonte" type="number" min="1" max="60" value="${cfg.dias}" style="width:44px;${inp}"> dias</label>
+          <label title="Quantas horas por dia o jogo fica caçando">jogando <input data-inv-num="mkHorasDia" type="number" min="1" max="24" value="${cfg.horasDia}" style="width:40px;${inp}"> h/dia</label>
+          <span>Você tem <b style="color:${COR.txt}">${fmt(I.ouroTem)}</b> de ouro</span>
+        </div>`;
+      const td = 'padding:4px 6px;vertical-align:top';
+      const tdr = td + ';text-align:right;white-space:nowrap';
+      const corpo = itens
+        .map((it, i) => {
+          const ret = it.custo === 0 && it.tipo !== 'gratis'
+            ? `<b style="color:#7ee08a">sem ouro</b><br><small style="color:${COR.dim}">+${fmt(it.ganho)} ${un} no horizonte</small>`
+            : it.custo === 0
+            ? `<b style="color:#7ee08a">grátis</b><br><small style="color:${COR.dim}">+${fmt(it.ganho)} ${un} no horizonte</small>`
+            : ouroFoco
+              ? `<b style="color:${it.liquido > 0 ? '#7ee08a' : '#ff8a8a'}">${it.liquido > 0 ? '+' : ''}${fmt(it.liquido)}</b> <small>líquido</small><br><small style="color:${COR.dim}">rende ${fmt(it.ganho)} · custa ${fmt(it.custo)}</small>`
+              : `<b style="color:#7ee08a">+${fmt(it.porMi)} xp</b> <small>por 1 mi</small><br><small style="color:${COR.dim}">+${fmt(it.ganho)} xp · custa ${fmt(it.custo)}</small>`;
+          const ir = it.slugIr ? ` <button data-inv-ir="${esc(it.slugIr)}" style="border:0;border-radius:5px;padding:1px 8px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Trocar para esta hunt agora">ir</button>` : '';
+          const selo = it.futuro
+            ? ` <small style="color:#fcd34d">(mais tarde)</small>`
+            : it.semRecurso
+              ? ` <small style="color:#fcd34d">(falta o item)</small>`
+              : '';
+          return `<tr style="border-top:1px solid #ffffff10${it.semOuro || it.futuro || it.semRecurso ? ';opacity:.75' : ''}">
+            <td style="${td};color:${COR.dim}">${i + 1}</td>
+            <td style="${td}"><b>${it.ic} ${esc(it.titulo)}</b>${selo}${ir}<br><small style="color:${COR.dim}">${esc(it.det)}</small></td>
+            <td style="${tdr}">${ret}</td>
+          </tr>`;
+        })
+        .join('');
+      const vazio = `<div style="padding:12px 10px;color:${COR.dim}">Nada a melhorar agora: você já está na melhor hunt com o melhor pokémon${I.temAnuncios ? ', e nenhum anúncio visto rende mais que o seu' : '. Abra o Mercado no jogo (aba Pokémon) para a extensão ver os anúncios e comparar'}.</div>`;
+      let shiny = '';
+      if (I.shiny?.de) {
+        shiny = `<div style="${CARD}"><b>✨ Para shiny</b> · trocar <b>${esc(I.shiny.de.b.nome)}</b> por <b>${esc(I.shiny.para.b.nome)}</b> gasta ${Math.round(I.shiny.eco * 100)}% menos ouro por shiny${
+          I.shiny.para.shH < I.shiny.de.shH ? ', mas o shiny demora mais' : ''
+        }. Detalhes na aba 🥚 Shiny & Fragmentos.</div>`;
+      } else if (I.shiny?.ok) {
+        shiny = `<div style="${CARD}"><b>✨ Para shiny</b> · a bola que gasta menos ouro por shiny aqui é a <b>${esc(I.shiny.ok.b.nome)}</b>${I.shiny.mais && I.shiny.mais !== I.shiny.ok ? `; a que tira shiny mais rápido é a ${esc(I.shiny.mais.b.nome)}` : ''}.</div>`;
+      }
+      const recursos = (I.recursos || [])
+        .map(
+          (it) => `<tr style="border-top:1px solid #ffffff10${it.semRecurso ? ';opacity:.75' : ''}"><td style="${td}"><b>${it.ic} ${esc(it.titulo)}</b>${it.semRecurso ? ` <small style="color:#fcd34d">(faltam peças)</small>` : ''}<br><small style="color:${COR.dim}">${esc(it.det)}</small></td><td style="${tdr}"><b style="color:#7ee08a">+${fmt(it.ganho)} ${un}</b><br><small style="color:${COR.dim}">no horizonte</small></td></tr>`
+        )
+        .join('');
+      const blocoRecursos = recursos ? `<div style="${CARD}"><b>Sem gastar ouro (outros recursos)</b><table style="width:100%;border-collapse:collapse;margin-top:4px">${recursos}</table></div>` : '';
+      return `${topo}
+        ${itens.length ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th style="padding:4px 6px;color:${COR.dim}">#</th><th style="text-align:left;padding:4px 6px;color:${COR.dim}">O que fazer</th><th style="text-align:right;padding:4px 6px;color:${COR.dim}">${ouroFoco ? 'Retorno no horizonte' : 'XP por ouro'}</th></tr></thead><tbody>${corpo}</tbody></table>` : vazio}
+        ${blocoRecursos}
+        ${shiny}
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px">
+          Ganho somado em ${cfg.dias} dia${cfg.dias > 1 ? 's' : ''} jogando ${cfg.horasDia} h/dia (o Prey vale só até o fim do dia). Compras no Mercado usam a mesma simulação do 💰 Vale comprar? (o pokémon sobe de nível no caminho)
+          e só entram anúncios que você já viu ao abrir o Mercado. Ouro: "líquido" = o que rende a mais menos o preço; não conta revender o pokémon depois.
+          Evoluir e refinar: o custo em ouro é o que as pedras valeriam vendidas ao NPC; refino só no ativo; evolução no ativo e nos 6 que mais rendem; a nota/IV/qualidade seguem iguais. TM Elemental: Z-Move de poder 2800, testado nas 15 melhores hunts. Boosts da Loja não entram: são comprados com diamantes, não com ouro. A extensão só recomenda: comprar é com você, no jogo.
+        </div>`;
+    }
+
+    // ── 🧺 Manter ou vender? Triagem dos seus pokémon com as regras públicas do jogo ──
+    // Nota (shared/nota-pokemon), nota na forma final (shared/potencial-nota), raridade (shared/pokemon-raro),
+    // preço no NPC (shared/sell-value) e limite do Depot (shared/teto-pokemon). Só recomenda: não vende nada.
+    let TRI_MODS = null;
+    let carregandoTri = null;
+    function modsTriagem() {
+      if (TRI_MODS) return Promise.resolve(TRI_MODS);
+      if (!carregandoTri) {
+        const v = CAT?.versao;
+        const q = v ? `?v=${encodeURIComponent(v)}` : '';
+        const imp = (p) => importar(`/shared/${p}.mjs${q}`).catch((e) => (log(`não carreguei ${p}`, e), null));
+        carregandoTri = Promise.all([imp('nota-pokemon'), imp('potencial-nota'), imp('pokemon-raro'), imp('sell-value'), imp('teto-pokemon')]).then(
+          ([nota, pot, raro, venda, teto]) => {
+            TRI_MODS = { nota, pot, raro, venda, teto };
+            return TRI_MODS;
+          }
+        );
+      }
+      return carregandoTri;
+    }
+    let triFiltro = lerPref('triFiltro', 'todos');
+    let triMostrar = 60;
+    let CACHE_TRI = null;
+    const TRI_ROT = {
+      time: { ic: '🟢', rot: 'No time', cor: '#7ee08a' },
+      raro: { ic: '💎', rot: 'Raro: manter', cor: '#fcd34d' },
+      util: { ic: '🟢', rot: 'Manter: rende bem', cor: '#7ee08a' },
+      evoluir: { ic: '🟡', rot: 'Evoluir/treinar', cor: '#fcd34d' },
+      repetido: { ic: '🔁', rot: 'Repetido', cor: '#b9a5cc' },
+      mercado: { ic: '💰', rot: 'Anunciar no Mercado', cor: '#93c5fd' },
+      npc: { ic: '🔻', rot: 'Vender no NPC', cor: '#ff8a8a' },
+    };
+    const medianaOuNull = (l) => {
+      if (!l.length) return null;
+      const s = l.slice().sort((a, b) => a - b);
+      const m = s.length >> 1;
+      return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+    };
+    function triagem() {
+      const E = D.estado;
+      const M = TRI_MODS;
+      if (!E || !CAT || !M) return null;
+      const pks = E.pokemons || [];
+      const sig = `${pks.length}:${pks.reduce((s, p) => s + (Number(p.level) || 0) + (Number(p.id) || 0) % 997, 0)}:${E.activeId}:${CONFIG.criterio}:${D.anuncios?.size || 0}`;
+      if (CACHE_TRI && CACHE_TRI.sig === sig && Date.now() - CACHE_TRI.em < 120_000) return CACHE_TRI.r;
+      const buscar = (id) => CAT.esp.get(Number(id)) || null;
+      const travados = new Set((E.automation?.pokemonTravado || []).map(Number));
+      // espécies com o preço de venda normalizado como o jogo faz (cópias: não mexe no catálogo)
+      const espVenda = new Map();
+      const buscarVenda = (id) => {
+        id = Number(id);
+        if (!espVenda.has(id)) {
+          const e = buscar(id);
+          const c = e ? { ...e } : null;
+          try { if (c && M.venda?.normalizarSellValue) M.venda.normalizarSellValue(c); } catch {}
+          espVenda.set(id, c);
+        }
+        return espVenda.get(id);
+      };
+      let potDe = null;
+      try { potDe = M.pot?.criarNotaPotencial ? M.pot.criarNotaPotencial(buscar) : null; } catch {}
+      const notaDe = (pk) => {
+        if (Number.isFinite(Number(pk.nota)) && pk.nota !== null) return Number(pk.nota);
+        try { return M.nota?.notaDePokemon ? M.nota.notaDePokemon(pk, buscar(pk.speciesId)) : null; } catch { return null; }
+      };
+      // uso nas hunts: o ranking do 🔁 Meu time (os 40 mais fortes + o ativo)
+      const time = avaliarTime();
+      const chave = time?.chave || (CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph');
+      const posTime = new Map((time?.lista || []).map((r, i) => [r.pk.id, { i, r }]));
+      const topoTime = time?.lista?.[0]?.melhor?.[chave] || 0;
+      // anúncios vistos no Mercado (ouro, não shiny) por espécie, com a nota de cada um
+      const anunciosPorEsp = new Map();
+      for (const a of D.anuncios?.values?.() || []) {
+        if (a.moeda !== 'gold' || !a.ficha || a.ficha.shiny) continue;
+        const sp = Number(a.ficha.speciesId);
+        let n = null;
+        try { n = M.nota?.notaDePokemon ? M.nota.notaDePokemon(a.ficha, buscar(sp)) : null; } catch {}
+        if (!anunciosPorEsp.has(sp)) anunciosPorEsp.set(sp, []);
+        anunciosPorEsp.get(sp).push({ preco: a.preco, nota: n, level: Number(a.ficha.level) || 1 });
+      }
+      const linhas = pks.map((pk) => {
+        const nota = notaDe(pk);
+        let pot = null;
+        try { pot = potDe ? potDe(pk) : null; } catch {}
+        if (nota != null && (pot == null || pot < nota)) pot = nota;
+        let motivos = [];
+        try { motivos = M.raro?.motivosRaro ? M.raro.motivosRaro(pk, nota) : []; } catch {}
+        let npc = null;
+        try { npc = M.venda?.precoVendaDoPokemon ? M.venda.precoVendaDoPokemon(pk, buscarVenda) : null; } catch {}
+        let naoAnuncia = 'nota';
+        try { naoAnuncia = M.nota?.motivoNaoAnunciavel ? M.nota.motivoNaoAnunciavel(pk, { get: buscar }) : 'nota'; } catch {}
+        const lista = anunciosPorEsp.get(Number(pk.speciesId)) || [];
+        const parecidos = nota == null ? lista : lista.filter((x) => x.nota == null || Math.abs(x.nota - nota) <= 0.5);
+        const ref = medianaOuNull(parecidos.map((x) => x.preco));
+        return {
+          pk,
+          nota,
+          pot,
+          motivos,
+          npc,
+          anunciavel: !naoAnuncia,
+          porque: naoAnuncia,
+          mercado: ref != null ? { mediana: ref, n: parecidos.length } : null,
+          travado: travados.has(Number(pk.id)),
+          noTime: pk.slot != null || pk.id === E.activeId,
+          uso: posTime.get(pk.id) || null,
+        };
+      });
+      // melhor de cada espécie (para marcar repetidos): nota, depois nível
+      const melhorEsp = new Map();
+      for (const l of linhas) {
+        const sp = Number(l.pk.speciesId);
+        const m = melhorEsp.get(sp);
+        const val = (x) => (x.pot ?? -1) * 1e6 + (Number(x.pk.level) || 0);
+        if (!m || val(l) > val(m)) melhorEsp.set(sp, l);
+      }
+      const contaEsp = new Map();
+      for (const l of linhas) contaEsp.set(Number(l.pk.speciesId), (contaEsp.get(Number(l.pk.speciesId)) || 0) + 1);
+      for (const l of linhas) {
+        const sp = Number(l.pk.speciesId);
+        const u = l.uso;
+        const rende = u && topoTime > 0 && (u.i < 6 || u.r.melhor[chave] >= topoTime * 0.85);
+        let v;
+        let txt;
+        if (l.noTime) {
+          v = 'time';
+          txt = l.pk.id === E.activeId ? 'é o seu pokémon ativo' : 'está no seu time';
+        } else if (l.motivos.length) {
+          v = 'raro';
+          const nomes = { shiny: 'shiny', lendario: 'lendário/mítico', p5: 'P5', nota: 'nota 5+' };
+          txt = l.motivos.map((m) => nomes[m] || m).join(', ') + (l.pk.shiny ? ' · shiny só vende por Gemas' : '');
+        } else if (rende) {
+          v = 'util';
+          txt = `nº ${u.i + 1} do seu time: ${fmt(u.r.melhor[chave])} ${chave === 'ouroh' ? 'ouro' : 'xp'}/h em ${u.r.melhor.nome}`;
+        } else if (l.nota != null && l.pot != null && l.pot >= 4.5 && l.pot - l.nota >= 0.5 && melhorEsp.get(sp) === l) {
+          v = 'evoluir';
+          txt = `nota ${l.nota.toFixed(1).replace('.', ',')} agora → ${l.pot.toFixed(1).replace('.', ',')} na forma final`;
+        } else if (melhorEsp.get(sp) !== l && contaEsp.get(sp) > 1) {
+          v = 'repetido';
+          const b = melhorEsp.get(sp);
+          txt = `você tem ${contaEsp.get(sp)} desta espécie; o melhor é Nv ${b.pk.level}${b.pot != null ? ` (nota ${b.pot.toFixed(1).replace('.', ',')})` : ''}`;
+          if (l.anunciavel && l.mercado && l.npc != null && l.mercado.mediana > l.npc * 1.2) txt += ` · vale mais no Mercado (~${fmt(l.mercado.mediana)})`;
+          else if (l.npc != null) txt += ` · NPC ~${fmt(l.npc)}`;
+        } else if (l.anunciavel && (!l.mercado || l.npc == null || l.mercado.mediana > l.npc * 1.2)) {
+          v = 'mercado';
+          txt = l.mercado
+            ? `${l.mercado.n} anúncio${l.mercado.n > 1 ? 's' : ''} parecido${l.mercado.n > 1 ? 's' : ''} por ~${fmt(l.mercado.mediana)} (NPC paga ~${fmt(l.npc ?? 0)})`
+            : 'pode ser anunciado (Nv 50+ e nota 3,5+); abra o Mercado na espécie para ver o preço';
+        } else {
+          v = 'npc';
+          const pq = { nivel: 'Nv abaixo de 50', nota: 'nota abaixo de 3,5' }[l.porque];
+          txt = `${pq ? `não pode ir ao Mercado (${pq})` : 'no Mercado não paga mais que o NPC'} · NPC ~${fmt(l.npc ?? 0)}`;
+        }
+        if (l.travado && (v === 'npc' || v === 'repetido' || v === 'mercado')) txt += ' · está travado na sua Coleção: destrave no jogo se quiser vender';
+        l.v = v;
+        l.txt = txt;
+      }
+      const ordem = ['time', 'raro', 'util', 'evoluir', 'mercado', 'repetido', 'npc'];
+      linhas.sort((a, b) => ordem.indexOf(a.v) - ordem.indexOf(b.v) || (b.pot ?? -1) - (a.pot ?? -1) || (Number(b.pk.level) || 0) - (Number(a.pk.level) || 0));
+      const depot = linhas.filter((l) => l.pk.slot == null && !l.travado).length;
+      const colecao = linhas.filter((l) => l.pk.slot == null && l.travado).length;
+      const r = {
+        linhas,
+        depot,
+        colecao,
+        tetoDepot: Number(M.teto?.TETO_DEPOT) || 3000,
+        tetoColecao: Number(M.teto?.TETO_COLECAO) || 3000,
+        anunciosVistos: D.anuncios?.size || 0,
+        semTime: !time,
+      };
+      CACHE_TRI = { sig, em: Date.now(), r };
+      return r;
+    }
+    function htmlTriagem() {
+      if (!TRI_MODS) {
+        modsTriagem().then(() => statsVista === 'triagem' && desenharStats());
+        return `<div style="padding:16px;opacity:.8">carregando as regras de nota e venda do jogo…</div>`;
+      }
+      const t = triagem();
+      if (!t) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      const cont = {};
+      for (const l of t.linhas) cont[l.v] = (cont[l.v] || 0) + 1;
+      const bt = (f, rot) =>
+        `<button data-tri-filtro="${f}" style="border:0;border-radius:5px;padding:2px 9px;cursor:pointer;font:600 11px system-ui;background:${triFiltro === f ? COR.on : COR.off};color:${triFiltro === f ? '#fff' : COR.txt}">${rot}</button>`;
+      const filtros = [bt('todos', `Todos (${t.linhas.length})`)]
+        .concat(Object.keys(TRI_ROT).filter((k) => cont[k]).map((k) => bt(k, `${TRI_ROT[k].ic} ${TRI_ROT[k].rot} (${cont[k]})`)))
+        .join('');
+      const vis = t.linhas.filter((l) => triFiltro === 'todos' || l.v === triFiltro);
+      const pctDepot = t.depot / t.tetoDepot;
+      const avisoDepot =
+        pctDepot >= 0.95
+          ? `<b style="color:#ff8a8a">⚠ Depot quase cheio: ${fmt(t.depot)} de ${fmt(t.tetoDepot)}</b>`
+          : `Depot: ${fmt(t.depot)} de ${fmt(t.tetoDepot)}`;
+      const td = 'padding:3px 6px;white-space:nowrap';
+      const notaTxt = (n) => (n == null ? '—' : n.toFixed(1).replace('.', ','));
+      const corpo = vis
+        .slice(0, triMostrar)
+        .map((l) => {
+          const pk = l.pk;
+          const R = TRI_ROT[l.v];
+          const nt = l.nota == null ? '—' : l.pot != null && l.pot - l.nota >= 0.1 ? `${notaTxt(l.nota)} → <b>${notaTxt(l.pot)}</b>` : `<b>${notaTxt(l.nota)}</b>`;
+          return `<tr style="border-top:1px solid #ffffff10">
+            <td style="padding:3px 6px"><b>${pk.shiny ? '✨ ' : ''}${esc(pk.nome || CAT.esp.get(Number(pk.speciesId))?.name || '#' + pk.speciesId)}</b>${l.travado ? ' <span title="Na Coleção (travado)">🔒</span>' : ''}<br><small style="color:${COR.dim}">Nv ${pk.level}${pk.potencia ? ' · P' + pk.potencia : ''} · Q ${String(pk.quality ?? '').replace('.', ',')} · IV ${pk.ivTotal ?? '?'}</small></td>
+            <td style="${td};text-align:right" title="Nota do jogo (0 a 10); depois da seta, a melhor nota numa forma final ou Mega">${nt}</td>
+            <td style="padding:3px 6px"><b style="color:${R.cor}">${R.ic} ${R.rot}</b><br><small style="color:${COR.dim}">${esc(l.txt)}</small></td>
+          </tr>`;
+        })
+        .join('');
+      return `
+        <div style="padding:6px 10px;display:flex;flex-wrap:wrap;gap:5px;border-bottom:1px solid #ffffff14">${filtros}</div>
+        <div style="padding:6px 10px;color:${COR.dim};border-bottom:1px solid #ffffff14">
+          ${avisoDepot} · Coleção (🔒): ${fmt(t.colecao)} de ${fmt(t.tetoColecao)} · ${t.anunciosVistos ? `${fmt(t.anunciosVistos)} anúncios do Mercado vistos` : 'abra o Mercado no jogo para comparar preços'}
+        </div>
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr><th style="text-align:left;padding:4px 6px;color:${COR.dim}">Pokémon</th><th style="text-align:right;padding:4px 6px;color:${COR.dim}">Nota</th><th style="text-align:left;padding:4px 6px;color:${COR.dim}">Sugestão</th></tr></thead>
+          <tbody>${corpo || `<tr><td style="padding:10px;color:${COR.dim}" colspan="3">nenhum pokémon neste filtro</td></tr>`}</tbody>
+        </table>
+        ${vis.length > triMostrar ? `<div style="text-align:center;padding:8px"><button data-tri-mais style="border:0;border-radius:5px;padding:4px 12px;cursor:pointer;background:${COR.off};color:${COR.txt}">mostrar mais (${vis.length - triMostrar})</button></div>` : ''}
+        <div style="padding:6px 10px;color:${COR.dim};font-size:11px">
+          Ordem da decisão: no time → raro (shiny, lendário, P5 ou nota 5+, como o jogo considera) → rende bem nas suas hunts (entre os 6 melhores do 🔁 Meu time ou 85%+ do melhor)
+          → bom na forma final (nota 4,5+ e sobe 0,5+) → repetido (você tem um melhor da mesma espécie) → Mercado (Nv 50+ e nota 3,5+) → NPC.
+          Preço do NPC é estimado com a regra pública do jogo (~). A extensão só sugere: vender, oferendar ou sacrificar é com você, no jogo.
+        </div>`;
     }
 
     // ── 📈 Cards do Histórico: progresso de nível e gráfico de ganho ──
@@ -3312,7 +4652,7 @@
         </div>
         ${abasStatsHtml()}
         ${statsVista !== 'hunts'
-          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShiny() : statsVista === 'upg' ? htmlUpgrades() : htmlHistorico()}</div>`
+          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShiny() : statsVista === 'upg' ? htmlUpgrades() : statsVista === 'shinyfrag' ? htmlShinyFrag(lista, ctx) : statsVista === 'medido' ? htmlMedido(lista, ctx) : statsVista === 'triagem' ? htmlTriagem() : statsVista === 'investir' ? htmlInvestir() : statsVista === 'refino' ? htmlRefino() : htmlHistorico()}</div>`
           : `${metasHtml(lista)}
         <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14">
           <label title="Quantas vezes tentar trocar de hunt esperando uma brecha sem combate (~3 s cada) antes de pausar o combate / desistir">
@@ -3337,7 +4677,7 @@
         <div style="padding:6px 10px;color:${COR.dim};font-size:11px;border-top:1px solid #ffffff14">
           AutoHunt v${VERSAO} · cálculo próprio com as fórmulas da Pokepédia e os dados do jogo v${esc(CAT?.versao || '?')} ·
           abates/h inclui o tempo andando até o próximo selvagem (média) · ● = medido onde você já caçou com este pokémon (vale por 14 dias e substitui a estimativa) ·
-          risco = quanto do seu HP o golpe mais forte do selvagem tira · ★ Prey = bônus das suas cartelas de hoje, já somados · não conta Z-Move, Bestiário nem bônus de ginásio${apoioHtml()}
+          risco = quanto do seu HP o golpe mais forte do selvagem tira · ★ Prey = bônus das suas cartelas de hoje, já somados · conta o Z-Move do TM Elemental; não conta Bestiário nem bônus de ginásio${apoioHtml()}
         </div>`;
       el.querySelector('[data-fechar]').onclick = () => alternarStats(false);
       (el.querySelector('[data-cfg-tentativas]') || {}).onchange = (e) => {
@@ -3394,6 +4734,80 @@
         e.target.blur();
         desenharStats();
       };
+      el.querySelectorAll('[data-inv-num]').forEach(
+        (inp) =>
+          (inp.onchange = (e) => {
+            const k = e.target.dataset.invNum;
+            const teto = { mkHorizonte: 60, mkHorasDia: 24 }[k] || 60;
+            salvarPref(k, Math.max(1, Math.min(teto, Math.round(Number(e.target.value) || 1))));
+            e.target.blur();
+            desenharStats();
+          })
+      );
+      el.querySelectorAll('[data-inv-ir]').forEach(
+        (b) =>
+          (b.onclick = async () => {
+            const r = (ranking() || []).find((x) => x.slug === b.dataset.invIr);
+            if (!r || rodando) return;
+            rodando = true;
+            b.textContent = '…';
+            try {
+              log(`trocando para ${r.nome} (pedido no 💸 Onde investir?)…`);
+              const ok = await clicarNaArea({ slug: r.slug, nome: r.nome, regiao: r.area });
+              log(ok ? `✓ agora caçando ${r.nome}` : '✗ não consegui trocar');
+            } finally {
+              rodando = false;
+              desenharStats();
+            }
+          })
+      );
+      el.querySelectorAll('[data-tri-filtro]').forEach(
+        (b) =>
+          (b.onclick = () => {
+            triFiltro = b.dataset.triFiltro;
+            triMostrar = 60;
+            salvarPref('triFiltro', triFiltro);
+            desenharStats();
+          })
+      );
+      el.querySelector('[data-tri-mais]')?.addEventListener('click', () => {
+        triMostrar += 60;
+        desenharStats();
+      });
+      (el.querySelector('[data-rast-zerar]') || {}).onclick = () => {
+        if (!confirm('Zerar a contagem de shinies, capturas, bolas e drops do AutoHunt?')) return;
+        RAST = { v: 1, desde: Date.now(), hunts: {}, shinies: [], fugaInformada: RAST.fugaInformada };
+        rastMudou = true;
+        salvarRast(true);
+        desenharStats();
+      };
+      (el.querySelector('[data-ref-pk]') || {}).onchange = (e) => {
+        refPkId = e.target.value;
+        salvarPref('refPk', refPkId);
+        e.target.blur();
+        desenharStats();
+      };
+      (el.querySelector('[data-sim-hunt]') || {}).onchange = (e) => {
+        simSlug = e.target.value;
+        salvarPref('simHunt', simSlug);
+        e.target.blur();
+        desenharStats();
+      };
+      (el.querySelector('[data-sim-horas]') || {}).onchange = (e) => {
+        simHoras = Math.max(1, Math.min(8760, Math.round(Number(e.target.value) || 24)));
+        salvarPref('simHoras', simHoras);
+        e.target.blur();
+        desenharStats();
+      };
+      el.querySelectorAll('[data-sim-slug]').forEach(
+        (b) =>
+          (b.onclick = () => {
+            simSlug = b.dataset.simSlug;
+            salvarPref('simHunt', simSlug);
+            desenharStats();
+            document.querySelector('#autohunt-stats [data-sim-topo]')?.scrollIntoView({ block: 'start' });
+          })
+      );
       el.querySelector('[data-mais]')?.addEventListener('click', () => {
         statsMostrar += 25;
         desenharStats();
