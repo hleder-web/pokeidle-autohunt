@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.20.0
+// @version      2.17.0
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.20.0';
+    const VERSAO = '2.17.0';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -153,7 +153,7 @@
         ts: agora,
         xp,
         ouro: Number(E.gold) || 0,
-        slug: E.huntSlug || null,
+        slug: (!E.noCentro && E.huntSlug) || null,
         pkId: pk?.id ?? null,
         pkXp: Number.isFinite(Number(pk?.xp)) ? Number(pk.xp) : null,
         pkNivel: Number(pk?.level) || 0,
@@ -217,8 +217,24 @@
             if (D.abates.length > 3000) D.abates.splice(0, 1000);
           }
         }
+      } else if (m.t === 'market' && m.aba === 'historicoGlobal' && Number(m.seq) >= 987650000) {
+        try {
+          aoHistShiny(m);
+        } catch (e) {
+          log('vendas de shiny falharam', e);
+        }
+      } else if (m.t === 'market' && m.aba === 'especies') {
+        try {
+          aoEspeciesShiny(m);
+        } catch (e) {
+          log('preços de shiny por espécie falharam', e);
+        }
       } else if (m.t === 'market' && Array.isArray(m.linhas)) {
         guardarAnuncios(m.linhas, m);
+      } else if (m.t === 'market' && m.aba === 'itens' && m.resumo) {
+        try {
+          registrarCotacao(m.resumo);
+        } catch {}
       }
     }
     // Anúncios de pokémon vistos no Mercado do jogo (só lê o que o jogo já mostrou; não pede nada ao servidor).
@@ -236,6 +252,9 @@
         if (a?.tipo !== 'pokemon' || !a.ficha || a.ficha.leilao === true || !(Number(a.preco) > 0)) continue;
         if (!D.anuncios.has(a.id)) novos++;
         D.anuncios.set(a.id, { id: a.id, preco: Number(a.preco), moeda: a.moeda === 'orb' ? 'orb' : 'gold', ficha: a.ficha, vendedor: a.vendedor, visto: agora });
+        try {
+          registrarPrecoShiny(D.anuncios.get(a.id));
+        } catch {}
       }
       for (const [id, a] of D.anuncios) if (agora - a.visto > 60 * 60_000) D.anuncios.delete(id);
       if (D.anuncios.size > 6000) [...D.anuncios.keys()].slice(0, D.anuncios.size - 6000).forEach((id) => D.anuncios.delete(id));
@@ -245,6 +264,7 @@
     class WSEscuta extends WS0 {
       constructor(...a) {
         super(...a);
+        D.ws = this;
         this.addEventListener('message', (e) => aoMsg(e.data));
       }
     }
@@ -442,6 +462,11 @@
       // Z-Move do TM Elemental: o jogo põe na lista de golpes do pokémon (mesmo cooldown ajustado pelo Speed)
       const tmGolpe = pk.tmElemental && CAT.mods.tmEl?.golpeTmElemental ? CAT.mods.tmEl.golpeTmElemental(pk.tmElemental, pk.tmFisico) : null;
       if (tmGolpe) golpes.push({ ...tmGolpe, cd: cdm.cooldownGolpeComSpeed(tmGolpe.cooldownMs, speedBase, ivSpd) / 1000 });
+      else if (pk.tmElemental) {
+        // sem o módulo do jogo: Z-Move aplicado no pokémon (Professor Carvalho), poder 2800, recarga 60 s
+        const tz = String(pk.tmElemental).toUpperCase();
+        golpes.push({ name: `Z-Move ${tz}`, power: 2800, type: tz, category: pk.tmFisico ? 'PHYSICAL' : 'SPECIAL', cd: 60, tmElemental: tz });
+      }
       return {
         W,
         E,
@@ -468,6 +493,7 @@
         bonusLoot: CAT.mods.ha?.bonusLootPct ? CAT.mods.ha.bonusLootPct(E, Date.now(), W.tiposBoost) : 0,
         prey: efeitosPrey(E),
         shiny: infoShiny(W, E),
+        aoe: !!pk.tmAoe,
       };
     }
 
@@ -508,7 +534,7 @@
       const eInv = ctx.efAmp(ctx.tipos[0], t1, t2) || ctx.efAmp(ctx.tipos[1] || ctx.tipos[0], t1, t2);
       const dInv = danoBase(ctx.pk.level, 30, ctx.st.atk, def) * 1.5 * eInv * ALEATORIO_MEDIO;
       let dps = dInv / ctx.T_INV;
-      let melhor = { nome: 'Investida', d: dInv };
+      let melhor = { nome: 'Investida', d: dInv, cat: 'PHYSICAL' };
       let tmD = 0;
       for (const g of ctx.golpes) {
         const esp = g.category === 'SPECIAL';
@@ -524,9 +550,9 @@
         }
         if (d <= dInv) continue; // o pokemon prefere a Investida a um golpe pior
         dps += d / g.cd - (dInv / ctx.T_INV) * (ctx.T_INT / g.cd);
-        if (d > melhor.d) melhor = { nome: g.name, d };
+        if (d > melhor.d) melhor = { nome: g.name, d, cat: g.category };
       }
-      return { dps: Math.max(dps, 0.001), melhor: melhor.nome, mult: Math.max(eInv, 0), tmD };
+      return { dps: Math.max(dps, 0.001), melhor: melhor.nome, melhorCat: melhor.cat, mult: Math.max(eInv, 0), tmD };
     }
 
     // ── Shiny: o brilho é sorteado a cada arremesso (1 em 24.000; ×2 com Shiny Boost), uma bola por selvagem
@@ -554,11 +580,24 @@
     function infoShiny(W, E) {
       const base = Number(W.chanceShiny) || 0;
       if (!(base > 0)) return null;
-      const boostAte = Number(E.loja?.boosts?.shiny) || 0;
-      const boost = Date.now() < boostAte ? Number((W.tiposBoost || []).find((b) => b.chave === 'shiny')?.mult) || 2 : 1;
-      // Capture Boost da Loja: dobra a chance da bola
-      const capAte = Number(E.loja?.boosts?.captura) || 0;
-      const boostCap = Date.now() < capAte ? Number((W.tiposBoost || []).find((b) => b.chave === 'captura')?.mult) || 2 : 1;
+      // Boosts: Loja (Shiny ×2, Capture ×2) e pontos de canal da Kick/Twitch (+15% cada), todos multiplicam
+      const agora = Date.now();
+      const tb = (k) => Number((W.tiposBoost || []).find((b) => b.chave === k)?.mult) || 2;
+      const fontes = [];
+      const add = (nome, tipo, mult, ate) => fontes.push({ nome, tipo, mult, ate: Number(ate) || 0 });
+      add('Shiny Boost', 'shiny', tb('shiny'), E.loja?.boosts?.shiny);
+      add('Capture Boost', 'captura', tb('captura'), E.loja?.boosts?.captura);
+      for (const [nome, o] of [['Kick', E.kick], ['Twitch', E.twitch]]) {
+        if (!o?.vinculado && !o?.bonus) continue;
+        const m = 1 + (Number(o.pct) || 15) / 100;
+        add(`${nome} shiny`, 'shiny', m, o.bonus?.shiny);
+        add(`${nome} captura`, 'captura', m, o.bonus?.captura);
+      }
+      const multDe = (tipo) => fontes.filter((f) => f.tipo === tipo && f.ate > agora).reduce((m, f) => m * f.mult, 1);
+      const boost = multDe('shiny');
+      const boostCap = multDe('captura');
+      const boostLoja = fontes[0].ate > agora ? fontes[0].mult : 1;
+      const boostCapLoja = fontes[1].ate > agora ? fontes[1].mult : 1;
       const a = E.automation || {};
       const temBola = (b) => (Number(E.balls?.[b.id]) || 0) > 0;
       const melhorDe = (l) => l.sort((x, y) => (Number(y.catchRate) || 0) - (Number(x.catchRate) || 0))[0] || null;
@@ -575,6 +614,9 @@
         base,
         boost,
         boostCap,
+        boostLoja,
+        boostCapLoja,
+        fontes,
         chance: base * boost,
         bola,
         auto,
@@ -610,6 +652,7 @@
       let tKillTm = 0;
       let risco = 0;
       let melhor = '';
+      let melhorCat = 'PHYSICAL';
       let mult = 0;
       let conhecidas = 0;
       for (const se of h.especies) {
@@ -637,6 +680,7 @@
         tKill += t * peso;
         tKillTm += tTm * peso;
         melhor = r.melhor;
+        melhorCat = r.melhorCat || melhorCat;
         mult = Math.max(mult, r.mult);
         // risco: golpe mais forte de um selvagem forte (IV 28, aleatório no máximo) no seu pokemon
         for (const g of s.attacks || []) {
@@ -653,6 +697,11 @@
         }
       }
       if (!conhecidas) return null;
+      // disco AoE: cada golpe acerta vários selvagens juntos (estimativa de AOE_ALVOS por golpe)
+      if (ctx.aoe) {
+        tKill /= Math.min(AOE_ALVOS, porOnda);
+        tKillTm /= Math.min(AOE_ALVOS, porOnda);
+      }
       // tempo entre um abate e o próximo (andar até o selvagem, nova onda): calibrado em abates/h medidos no jogo
       // (v2.11: Onix 975, Rhydon 711, Ancient Pupitar 543 abates/h com o mesmo pokémon)
       const diluicao = extrasOnda ? PAUSA_ONDA_S / porOnda - PAUSA_ONDA_S / (porOnda + extrasOnda) : 0;
@@ -675,13 +724,16 @@
       }
       let shK = 0;
       let shEnc = 0;
+      const shEsp = [];
       if (ctx.shiny) {
         for (const se of h.especies) {
           const s = CAT.esp.get(se.pokeId);
           if (!s || !ctx.shiny.tem(se.pokeId)) continue;
           const pS = ctx.shiny.chance * pesoDe(se);
           shEnc += pS;
-          shK += pS * ctx.shiny.pCap(s);
+          const pc = pS * ctx.shiny.pCap(s);
+          shK += pc;
+          shEsp.push({ sp: Number(se.pokeId), k: pc });
         }
       }
       return {
@@ -696,10 +748,12 @@
         ouroh: ouroK * kph,
         risco,
         melhor,
+        melhorCat,
         mult,
         prey: preyAqui,
         shinyh: shK * kph,
         shinyEnc: shEnc * kph,
+        shinyEsp: shEsp.map((x) => ({ sp: x.sp, h: x.k * kph })),
       };
     }
 
@@ -726,7 +780,7 @@
       const base = { ...r, kphModelo: r.kph };
       if (!m) return base;
       const f = m.fator;
-      return { ...base, kph: r.kph * f, xph: r.xph * f, xphPk: r.xphPk * f, ouroh: r.ouroh * f, shinyh: (r.shinyh || 0) * f, shinyEnc: (r.shinyEnc || 0) * f, medida: m };
+      return { ...base, kph: r.kph * f, xph: r.xph * f, xphPk: r.xphPk * f, ouroh: r.ouroh * f, shinyh: (r.shinyh || 0) * f, shinyEnc: (r.shinyEnc || 0) * f, shinyEsp: (r.shinyEsp || []).map((x) => ({ ...x, h: x.h * f })), medida: m };
     }
     let ultimaMedida = 0;
     function registrarMedida() {
@@ -1175,6 +1229,245 @@
       return { cartelas, chave, horasRest, fim, cartela2Diamantes: P.PREY_CARTELA2_DIAMANTES };
     }
 
+    // ───────────── 3h. 🔧 Upgrades: o que deixa o pokémon ativo mais forte (Mega, Z-Move, AoE, refino) ─────────────
+    const AOE_ALVOS = 3; // estimativa: selvagens atingidos por golpe com o disco AoE (área 11×11)
+    const Z_POWER = 2800;
+    const Z_CD_S = 60;
+    const REFINO_BASE = 500; // custo total de +N num stat = 500 × N³ pedras (shared/refino-stats.mjs)
+    // pedra de cada tipo (o pokemon do tipo larga a pedra: 0,2% a 0,5% por abate; também se compra no Mercado)
+    const STONE_TIPO = {
+      WATER: 'Water Stone', FIRE: 'Fire Stone', GRASS: 'Leaf Stone', ELECTRIC: 'Thunder Stone', ICE: 'Ice Stone',
+    };
+    const NOME_TIPO = {
+      WATER: 'Água', FIRE: 'Fogo', GRASS: 'Planta', ELECTRIC: 'Elétrico', ICE: 'Gelo', FIGHTING: 'Lutador', POISON: 'Veneno',
+      GROUND: 'Terra', FLYING: 'Voador', PSYCHIC: 'Psíquico', BUG: 'Inseto', ROCK: 'Pedra', GHOST: 'Fantasma', DRAGON: 'Dragão',
+      DARK: 'Sombrio', STEEL: 'Aço', FAIRY: 'Fada', NORMAL: 'Normal',
+    };
+    // Recalcula os stats do pokémon com outra espécie (mega) ou outro refino, pela fórmula do jogo,
+    // mantendo a proporção sobre os stats que o jogo mandou (assim não perde nada que o jogo já soma).
+    function pkComStats(pk, espNova, refinoNovo) {
+      const g = CAT.mods.gin;
+      const esp = CAT.esp.get(pk.speciesId);
+      if (!g?.statsNoNivel || !esp || !pk.ivs) return null;
+      const s0 = g.statsNoNivel(pk, esp, pk.level);
+      const s1 = g.statsNoNivel({ ...pk, refino: refinoNovo ?? pk.refino }, espNova || esp, pk.level);
+      if (!s0 || !s1) return null;
+      const st = {};
+      for (const k of ['hp', 'atk', 'def', 'spAtk', 'spDef', 'speed']) st[k] = (Number(pk.stats[k]) || 0) * (s1[k] / Math.max(1, s0[k]));
+      return { ...pk, stats: st, maxHp: pk.maxHp ? pk.maxHp * (s1.hp / Math.max(1, s0.hp)) : undefined };
+    }
+    function megasDe(pk) {
+      if (Number(pk.speciesId) >= 3000) return [];
+      const dex = Number(pk.speciesId);
+      return [...CAT.esp.values()].filter((e) => Number(e.pokeId) >= 3000 && Number(e.pokeId) < 5000 && Number(e.pokeId) % 1000 === dex && /^Mega /.test(e.name || ''));
+    }
+    // O que você tem na mochila para cada upgrade (ids e custos vêm do próprio jogo: welcome.mega, welcome.tmResearcher,
+    // welcome.pedrasEvolucao). Fragmentos de Mega e peças de Z-Move/AoE são genéricos: viram a pedra/disco que você escolher.
+    const BOSS_TOKEN_ID = 70000;
+    function recursosUpgrade(pk, tipos) {
+      const W = D.welcome || {};
+      const it = D.estado?.items || {};
+      const q = (id) => (id == null ? 0 : Math.max(0, Math.floor(Number(it[id]) || 0)));
+      const mg = W.mega || {};
+      const tm = W.tmResearcher || {};
+      const shiny = !!pk.shiny;
+      const pedrasMega = (mg.pedras || []).filter((x) => Number(x.dex) === Number(pk.speciesId) && (!shiny || x.itemShinyId != null));
+      const pe = W.pedrasEvolucao || {};
+      const pedrasRef = [...new Set(tipos.map((t) => pe[t]?.itemId ?? pe.NORMAL?.itemId).filter((x) => x != null))];
+      return {
+        mega: {
+          frag: q(shiny ? mg.fragmentoShinyId : mg.fragmentoId),
+          custo: Number(shiny ? mg.custoShiny : mg.custo) || 10,
+          shiny,
+          pedras: pedrasMega.map((x) => ({ megaPokeId: Number(x.megaPokeId), nome: x.nome, pedra: x.pedra, tem: q(shiny ? x.itemShinyId : x.itemId) })),
+        },
+        z: { pecas: q(tm.pieceElemental), custo: Number(tm.custoElemental) || 10, discos: Object.fromEntries((tm.discos || []).map((d) => [d.tipo, q(d.itemId)])) },
+        aoe: { pecas: q(tm.pieceAoe), custo: Number(tm.custoAoe) || 10, disco: q(tm.diskAoe) },
+        pedras: pedrasRef.reduce((a, id) => a + q(id), 0),
+        nomePedras: [...new Set(tipos.map((t) => pe[t]?.nome).filter(Boolean))].join(' ou ') || 'pedras do tipo',
+        tokens: q(BOSS_TOKEN_ID),
+        temDados: !!(W.mega || W.tmResearcher),
+        ouro: Number(D.estado?.gold) || 0,
+        preco: {
+          mega: Number(PRECO_ITEM[shiny ? mg.fragmentoShinyId : mg.fragmentoId]) || 0,
+          z: Number(PRECO_ITEM[tm.pieceElemental]) || 0,
+          aoe: Number(PRECO_ITEM[tm.pieceAoe]) || 0,
+          pedra: Math.min(...pedrasRef.map((id) => Number(PRECO_ITEM[id]) || Infinity)),
+          token: Number(PRECO_ITEM[BOSS_TOKEN_ID]) || 0,
+          pedraMega: Object.fromEntries(pedrasMega.map((x) => [x.megaPokeId, Number(PRECO_ITEM[shiny ? x.itemShinyId : x.itemId]) || 0])),
+          discoAoe: Number(PRECO_ITEM[tm.diskAoe]) || 0,
+          discos: Object.fromEntries((tm.discos || []).map((d) => [d.tipo, Number(PRECO_ITEM[d.itemId]) || 0])),
+        },
+      };
+    }
+    // ✅ dá agora / ❌ falta: para uma linha de upgrade
+    function statusUpgrade(l, rec) {
+      if (!rec.temDados) return { pode: null, txt: 'sem dados da mochila' };
+      const st = statusUpgrade0(l, rec);
+      if (st.pode !== false) return st;
+      // quanto custa comprar o que falta no Mercado (o mais barato entre peças/fragmentos e o item pronto)
+      const pr = rec.preco || {};
+      const ops = [];
+      if (l.grupo === 'mega') {
+        if (pr.mega) ops.push(pr.mega * (rec.mega.custo - rec.mega.frag));
+        if (pr.pedraMega?.[l.megaId]) ops.push(pr.pedraMega[l.megaId]);
+      } else if (l.grupo === 'z') {
+        if (pr.z) ops.push(pr.z * (rec.z.custo - rec.z.pecas));
+        if (pr.discos?.[l.zTipo]) ops.push(pr.discos[l.zTipo]);
+      } else if (l.grupo === 'aoe') {
+        if (pr.aoe) ops.push(pr.aoe * (rec.aoe.custo - rec.aoe.pecas));
+        if (pr.discoAoe) ops.push(pr.discoAoe);
+      } else if (l.grupo === 'refino' && Number.isFinite(pr.pedra)) ops.push(pr.pedra * Math.max(0, l.custo - rec.pedras));
+      if (!ops.length) return st;
+      const custo = Math.min(...ops);
+      st.custoOuro = custo;
+      st.txt += ` · no Mercado: ~${fmt(custo)} de ouro${rec.ouro >= custo ? ' — ✅ seu ouro dá' : ` (você tem ${fmt(rec.ouro)})`}`;
+      if (rec.ouro >= custo) st.compravel = true;
+      return st;
+    }
+    function statusUpgrade0(l, rec) {
+      if (l.grupo === 'mega') {
+        const pd = rec.mega.pedras.find((x) => x.megaPokeId === l.megaId) || rec.mega.pedras[0];
+        if (pd?.tem) return { pode: true, txt: `✅ você já tem a ${pd.pedra}: é só megaevoluir` };
+        if (rec.mega.frag >= rec.mega.custo) return { pode: true, txt: `✅ dá para fabricar a ${pd?.pedra || 'pedra'} (${rec.mega.frag}/${rec.mega.custo} fragmentos)` };
+        return { pode: false, txt: `❌ faltam ${rec.mega.custo - rec.mega.frag} fragmentos de Mega${rec.mega.shiny ? ' Shiny' : ''} Stone (${rec.mega.frag}/${rec.mega.custo})` };
+      }
+      if (l.grupo === 'z') {
+        if (rec.z.discos[l.zTipo]) return { pode: true, txt: '✅ você já tem o disco: é só aplicar' };
+        if (rec.z.pecas >= rec.z.custo) return { pode: true, txt: `✅ dá para fabricar (${rec.z.pecas}/${rec.z.custo} peças)` };
+        return { pode: false, txt: `❌ faltam ${rec.z.custo - rec.z.pecas} peças de Z-Move (${rec.z.pecas}/${rec.z.custo})` };
+      }
+      if (l.grupo === 'aoe') {
+        if (rec.aoe.disco) return { pode: true, txt: '✅ você já tem o disco AoE: é só aplicar' };
+        if (rec.aoe.pecas >= rec.aoe.custo) return { pode: true, txt: `✅ dá para fabricar (${rec.aoe.pecas}/${rec.aoe.custo} peças)` };
+        return { pode: false, txt: `❌ faltam ${rec.aoe.custo - rec.aoe.pecas} peças de AoE (${rec.aoe.pecas}/${rec.aoe.custo})` };
+      }
+      if (l.grupo === 'refino') {
+        if (rec.pedras >= l.custo) return { pode: true, txt: `✅ você tem ${fmt(rec.pedras)} ${rec.nomePedras}` };
+        return { pode: false, txt: `❌ tem ${fmt(rec.pedras)} de ${fmt(l.custo)} ${rec.nomePedras}` };
+      }
+      return { pode: null, txt: '' };
+    }
+    const CACHE_UPG = { k: '', em: 0, r: null };
+    function simularUpgrades() {
+      const E = D.estado;
+      const W = D.welcome;
+      if (!E || !W || !CAT) return null;
+      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      if (!pk?.stats) return null;
+      const chave = CONFIG.criterio === 'ouro' ? 'ouroh' : 'xph';
+      const k = `${pk.id}:${pk.level}:${chave}:${E.level}:${JSON.stringify(pk.refino || {})}:${pk.tmElemental || ''}:${pk.tmAoe ? 1 : 0}:${pk.speciesId}`;
+      if (CACHE_UPG.k === k && Date.now() - CACHE_UPG.em < 300_000) return comRecursos(CACHE_UPG.r);
+      const hunts = W.hunts || [];
+      const esp = CAT.esp.get(pk.speciesId);
+      const tipos = pk.tipos || [esp?.type1, esp?.type2].filter(Boolean);
+      const rodar = (p) => {
+        const ctx = p && contexto(p);
+        return ctx ? melhorEm(ctx, hunts) : null;
+      };
+      const atual = rodar(pk);
+      if (!atual) return null;
+      const linhas = [];
+      const add = (grupo, rot, p, como, extra = {}) => {
+        const r = rodar(p);
+        if (r) linhas.push({ grupo, rot, r, ganho: r[chave] / Math.max(1, atual[chave]) - 1, como, ...extra });
+        return r;
+      };
+      const nomeEsp = esp?.name || pk.nome || 'pokémon';
+      // Mega
+      let pkMegaMelhor = null;
+      let megaMelhor = null;
+      for (const m of megasDe(pk)) {
+        const pm = pkComStats(pk, m);
+        if (!pm) continue;
+        const p2 = { ...pm, speciesId: m.pokeId, tipos: [m.type1, m.type2].filter(Boolean) };
+        const r = add('mega', m.name, p2, `${pk.shiny ? 'Mega Shiny Stone' : 'Mega Stone'} da espécie: junte os fragmentos nos bosses e fabrique no Professor Carvalho → Mega`, { tiposNovos: p2.tipos, megaId: Number(m.pokeId) });
+        if (r && (!megaMelhor || r[chave] > megaMelhor[chave])) {
+          megaMelhor = r;
+          pkMegaMelhor = p2;
+        }
+      }
+      // Z-Move (um por pokémon, do tipo dele; especial ou físico)
+      let pkZ = null;
+      if (!pk.tmElemental) {
+        let best = null;
+        for (const t of tipos) {
+          for (const fisico of [false, true]) {
+            const p2 = { ...pk, tmElemental: t, tmFisico: fisico };
+            const r = rodar(p2);
+            if (r && (!best || r[chave] > best.r[chave])) best = { r, p2, t, fisico };
+          }
+        }
+        if (best) {
+          pkZ = best.p2;
+          linhas.push({
+            grupo: 'z',
+            zTipo: best.t,
+            rot: `Z-Move ${NOME_TIPO[best.t] || best.t} (${best.fisico ? 'físico' : 'especial'})`,
+            r: best.r,
+            ganho: best.r[chave] / Math.max(1, atual[chave]) - 1,
+            como: `Peças de Z-Move (bosses) → Professor Carvalho → Z-Move → Craftar (escolha ${NOME_TIPO[best.t] || best.t}) → Aplicar${best.fisico ? ' e marque físico' : ''}`,
+          });
+        }
+      }
+      // AoE
+      if (!pk.tmAoe) add('aoe', 'Disco AoE (golpes em área)', { ...pk, tmAoe: true }, 'Peças de AoE (bosses) → Professor Carvalho → AoE → Craftar → Aplicar', { estimativa: true });
+      // Refino no stat de ataque que mais rende
+      const ref = pk.refino || {};
+      const statAtq = (atual.melhorCat || (Number(pk.stats.spAtk) >= Number(pk.stats.atk) ? 'SPECIAL' : 'PHYSICAL')) === 'SPECIAL' ? 'spAtk' : 'atk';
+      const nomeStat = statAtq === 'spAtk' ? 'SpAtk' : 'Atk';
+      const n0 = Number(ref[statAtq]) || 0;
+      for (const n of [3, 5, 10]) {
+        const pr = pkComStats(pk, null, { ...ref, [statAtq]: n0 + n });
+        if (!pr) continue;
+        const custo = REFINO_BASE * ((n0 + n) ** 3 - n0 ** 3);
+        add('refino', `Refino +${n} em ${nomeStat}`, pr, `${fmt(custo)} ${tipos.map((t) => STONE_TIPO[t] || 'pedras do tipo').join(' ou ')} (ficha do pokémon → Refinar stats-base)`, { custo });
+      }
+      // Tudo junto (o que ainda falta)
+      let combo = pkMegaMelhor ? { ...pkMegaMelhor } : { ...pk };
+      const partes = [];
+      if (pkMegaMelhor) partes.push('Mega');
+      if (pkZ) {
+        combo = { ...combo, tmElemental: pkZ.tmElemental, tmFisico: pkZ.tmFisico };
+        partes.push('Z-Move');
+      }
+      if (!pk.tmAoe) {
+        combo = { ...combo, tmAoe: true };
+        partes.push('AoE');
+      }
+      if (partes.length >= 2) add('combo', `Tudo junto: ${partes.join(' + ')}`, combo, 'a soma das melhorias acima', { estimativa: !pk.tmAoe });
+      linhas.sort((a, b) => b.ganho - a.ganho);
+      const res = {
+        pk,
+        nomeEsp,
+        tipos,
+        chave,
+        atual,
+        linhas,
+        tem: { mega: Number(pk.speciesId) >= 3000, z: pk.tmElemental || null, zFisico: !!pk.tmFisico, aoe: !!pk.tmAoe, refino: ref },
+        semMega: !megasDe(pk).length && Number(pk.speciesId) < 3000,
+      };
+      CACHE_UPG.k = k;
+      CACHE_UPG.em = Date.now();
+      CACHE_UPG.r = res;
+      return comRecursos(res);
+    }
+    // a mochila muda o tempo todo: o "dá agora?" é refeito a cada vez (a simulação fica no cache)
+    function comRecursos(res) {
+      const rec = recursosUpgrade(res.pk, res.tipos);
+      for (const l of res.linhas) Object.assign(l, statusUpgrade(l, rec));
+      const combo1 = res.linhas.find((l) => l.grupo === 'combo');
+      if (combo1) {
+        const partes = res.linhas.filter((l) => ['mega', 'z', 'aoe'].includes(l.grupo));
+        const mega = partes.filter((l) => l.grupo === 'mega');
+        const precisa = [mega.length ? mega.some((l) => l.pode) : true, partes.find((l) => l.grupo === 'z')?.pode ?? true, partes.find((l) => l.grupo === 'aoe')?.pode ?? true];
+        combo1.pode = precisa.every(Boolean);
+        combo1.txt = combo1.pode ? '✅ dá para fazer tudo agora' : '❌ ainda falta material (veja cada linha)';
+      }
+      res.rec = rec;
+      return res;
+    }
+
     // ───────────── 3b. Metas: quanto tempo até tal nível / tal ouro ─────────────
     // XP total para chegar ao nível L (mesma curva do jogo, shared/boost-atrasados.mjs).
     const xpTotalDoNivel = (L) => (L <= 1 ? 0 : Math.round((50 / 3) * (L ** 3 - 6 * L ** 2 + 17 * L - 12)));
@@ -1281,7 +1574,7 @@
       const xp = Number(E?.xp);
       if (!Number.isFinite(xp)) return;
       const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
-      const cur = { ts: agora, xp, ouro: Number(E.gold) || 0, slug: E.huntSlug || null, pkId: pk?.id ?? null, pkXp: Number(pk?.xp) };
+      const cur = { ts: agora, xp, ouro: Number(E.gold) || 0, slug: (!E.noCentro && E.huntSlug) || null, pkId: pk?.id ?? null, pkXp: Number(pk?.xp) };
       const u = histUlt;
       histUlt = cur;
       if (!u) return;
@@ -1389,21 +1682,323 @@
       salvarHist();
     }
 
+    // ───────────── 3g. ✨ Shiny Hunt: vale caçar shiny ou farmar? ─────────────
+    // Preço dos shinies no Mercado. O jogo só deixa anunciar shiny em Gemas; para comparar com ouro,
+    // a cotação Gema → ouro sai do resumo de itens do Mercado (menor preço em ouro ÷ menor preço em gemas).
+    let PRECOS_SHINY = (lerPref('precosShiny', []) || []).filter((x) => x.moeda === 'orb');
+    let COTACAO = lerPref('cotacaoGema', null);
+    let PRECO_SHINY_EM = Number(lerPref('precoShinyEm', 0)) || 0;
+    let buscandoShiny = 0;
+    function registrarPrecoShiny(a) {
+      const f = a.ficha;
+      if (!f?.shiny || a.moeda !== 'orb' || !(a.preco > 0)) return;
+      const i = PRECOS_SHINY.findIndex((x) => x.id === a.id);
+      if (i >= 0) PRECOS_SHINY.splice(i, 1);
+      PRECOS_SHINY.push({ id: a.id, sp: Number(f.speciesId), preco: a.preco, moeda: 'orb', em: Date.now() });
+      const lim = Date.now() - 14 * 86_400_000;
+      PRECOS_SHINY = PRECOS_SHINY.filter((x) => x.em > lim).slice(-300);
+      salvarPref('precosShiny', PRECOS_SHINY);
+    }
+    const mediana = (l) => {
+      if (!l.length) return 0;
+      const o = [...l].sort((a, b) => a - b);
+      return o.length % 2 ? o[(o.length - 1) / 2] : (o[o.length / 2 - 1] + o[o.length / 2]) / 2;
+    };
+    let PRECO_ITEM = lerPref('precoItem', {}) || {};
+    function registrarCotacao(resumo) {
+      const pi = {};
+      for (const [id, v] of Object.entries(resumo || {})) if (Number(v?.minGold) > 0) pi[id] = Number(v.minGold);
+      if (Object.keys(pi).length) {
+        PRECO_ITEM = { ...pi, _em: Date.now() };
+        salvarPref('precoItem', PRECO_ITEM);
+      }
+      const r = [];
+      for (const v of Object.values(resumo || {})) {
+        const g = Number(v?.minGold);
+        const o = Number(v?.minOrb);
+        // itens baratos ficam no preço mínimo em gemas (2) e distorcem a conta: só os que valem 20+ gemas
+        if (g > 0 && o >= 20) r.push(g / o);
+      }
+      if (r.length < 2) return;
+      COTACAO = { ouroPorGema: mediana(r), n: r.length, em: Date.now() };
+      salvarPref('cotacaoGema', COTACAO);
+    }
+    // Pede ao Mercado (só leitura, como abrir a tela): os shinies mais baratos em gemas e o resumo de itens.
+    // No máximo 1 vez a cada 6 h, e nunca com uma janela do jogo aberta.
+    function atualizarPrecosShiny(forcar) {
+      const agora = Date.now();
+      if (agora - buscandoShiny < 15_000) return 'recente';
+      // leitura das vendas ainda em andamento: não recomeça
+      if (HIST_SCAN.ativo && agora - HIST_SCAN.pedidoEm < 10_000) return 'recente';
+      if (!forcar && agora - PRECO_SHINY_EM < 6 * 3_600_000 && VENDAS.n) return 'recente';
+      if (visivel($('#modal-corpo'))) return 'ocupado';
+      const ws = D.ws;
+      if (!ws || ws.readyState !== 1) return 'ocupado';
+      buscandoShiny = agora;
+      PRECO_SHINY_EM = agora;
+      salvarPref('precoShinyEm', agora);
+      try {
+        ws.send(JSON.stringify({ t: 'market.itens' }));
+        ws.send(
+          JSON.stringify({
+            t: 'market.listar',
+            tipo: 'pokemon',
+            moeda: 'orb',
+            busca: '',
+            ordem: 'baratos',
+            criterios: [],
+            elementos: [],
+            tiposUnidos: true,
+            categoria: '',
+            soShiny: true,
+            soP5: false,
+            soMega: false,
+            soLendario: false,
+            soTmElemental: false,
+            soTmAoe: false,
+            semOutland: false,
+            pagina: 0,
+            especieId: 0,
+          })
+        );
+        log('✨ pedindo preços de shiny ao Mercado (só leitura)');
+        setTimeout(() => {
+          try {
+            pedirHistShiny(0);
+          } catch {}
+        }, 1500);
+      } catch (e) {
+        log('não consegui pedir os preços de shiny', e);
+        return 'ocupado';
+      }
+      setTimeout(() => {
+        if (statsAberto && statsVista === 'shiny') desenharStats();
+      }, 3500);
+      return 'enviado';
+    }
+    function valorDeShiny(especiesIds) {
+      const lim = Date.now() - 2 * 86_400_000;
+      const recentes = PRECOS_SHINY.filter((x) => x.em > lim);
+      const base = recentes.length >= 3 ? recentes : PRECOS_SHINY;
+      const gemas = mediana(base.map((x) => x.preco));
+      const daHunt = base.filter((x) => especiesIds?.includes(x.sp)).map((x) => x.preco);
+      const gemasHunt = daHunt.length ? Math.min(...daHunt) : 0;
+      const k = Number(COTACAO?.ouroPorGema) || 0;
+      const ref = gemasHunt || gemas;
+      return {
+        gemas,
+        n: base.length,
+        gemasHunt,
+        nHunt: daHunt.length,
+        cotacao: k,
+        nCotacao: COTACAO?.n || 0,
+        em: Math.max(0, ...base.map((x) => x.em)),
+        usadoGemas: ref,
+        usado: ref && k ? ref * k : 0,
+      };
+    }
+    // Preço do shiny de cada espécie (vitrine de espécies do Mercado com o filtro shiny, em gemas)
+    let PRECO_ESP = lerPref('precoShinyEsp', {}) || {};
+    const ESP_SCAN = { ativo: false, pagina: 0, pedidoEm: 0, lidas: 0 };
+    const pedidoEspecies = (pagina) => ({
+      t: 'market.especies',
+      tipo: 'pokemon',
+      moeda: 'orb',
+      busca: '',
+      ordem: 'baratos',
+      criterios: [],
+      elementos: [],
+      tiposUnidos: true,
+      categoria: '',
+      soShiny: true,
+      soP5: false,
+      soMega: false,
+      soLendario: false,
+      soTmElemental: false,
+      soTmAoe: false,
+      semOutland: false,
+      pagina,
+    });
+    function pedirEspeciesShiny(pagina) {
+      const ws = D.ws;
+      if (!ws || ws.readyState !== 1) return (ESP_SCAN.ativo = false);
+      ESP_SCAN.ativo = true;
+      ESP_SCAN.pagina = pagina;
+      ESP_SCAN.pedidoEm = Date.now();
+      ws.send(JSON.stringify(pedidoEspecies(pagina)));
+      return true;
+    }
+    function aoEspeciesShiny(m) {
+      if (!ESP_SCAN.ativo || Date.now() - ESP_SCAN.pedidoEm > 8000) return;
+      if (ESP_SCAN.pagina === 0) {
+        PRECO_ESP = {};
+        ESP_SCAN.lidas = 0;
+      }
+      const agora = Date.now();
+      for (const l of m.linhas || []) {
+        const sp = Number(l?.speciesId);
+        const g = Number(l?.minOrb);
+        if (!sp || !(g > 0)) continue;
+        PRECO_ESP[sp] = { gemas: g, n: Number(l.shinys ?? l.anuncios) || 0, em: agora };
+        ESP_SCAN.lidas++;
+      }
+      const porPagina = Number(m.porPagina) || (m.linhas || []).length || 24;
+      const total = Number(m.total) || 0;
+      const proxima = ESP_SCAN.pagina + 1;
+      if ((m.linhas || []).length && proxima * porPagina < total && proxima < 40) {
+        setTimeout(() => pedirEspeciesShiny(proxima), 1500);
+      } else {
+        ESP_SCAN.ativo = false;
+        salvarPref('precoShinyEsp', PRECO_ESP);
+        log(`✨ preços de shiny lidos: ${Object.keys(PRECO_ESP).length} espécies`);
+        if (statsAberto && statsVista === 'shiny') desenharStats();
+      }
+    }
+
+    // Vendas reais de shiny (histórico global do Mercado, filtro shiny): o valor de cada espécie sai do que
+    // as pessoas pagaram, não do preço pedido nos anúncios (espécie com 1 anúncio costuma ter preço inflado).
+    let VENDAS = lerPref('vendasShiny', null) || { porEsp: {}, global: 0, n: 0, em: 0 };
+    const HIST_SEQ = 987650000;
+    const HIST_PAGINAS = 30;
+    const HIST_SCAN = { ativo: false, pagina: 0, pedidoEm: 0, precos: [] };
+    function pedirHistShiny(pagina) {
+      const ws = D.ws;
+      if (!ws || ws.readyState !== 1) return (HIST_SCAN.ativo = false);
+      HIST_SCAN.ativo = true;
+      HIST_SCAN.pagina = pagina;
+      HIST_SCAN.pedidoEm = Date.now();
+      if (pagina === 0) HIST_SCAN.precos = [];
+      // seq alto: a tela do jogo ignora a resposta (ela só pinta o seq que ela mesma pediu)
+      ws.send(JSON.stringify({ t: 'market.historicoGlobal', pagina, seq: HIST_SEQ + pagina, tipo: 'pokemon', soShiny: 1 }));
+      return true;
+    }
+    function aoHistShiny(m) {
+      if (!HIST_SCAN.ativo || Date.now() - HIST_SCAN.pedidoEm > 8000) return;
+      for (const l of m.linhas || []) {
+        const sp = Number(l?.ficha?.speciesId);
+        const g = Number(l?.bruto);
+        if (l?.moeda !== 'orb' || !sp || !(g > 0) || !l?.ficha?.shiny) continue;
+        HIST_SCAN.precos.push([sp, g]);
+      }
+      const prox = HIST_SCAN.pagina + 1;
+      if (m.temMais && (m.linhas || []).length && prox < HIST_PAGINAS) {
+        setTimeout(() => pedirHistShiny(prox), 1500);
+        return;
+      }
+      HIST_SCAN.ativo = false;
+      const todos = HIST_SCAN.precos.map((x) => x[1]);
+      if (todos.length < 5) return;
+      const G = mediana(todos);
+      const porEsp = {};
+      for (const [sp, g] of HIST_SCAN.precos) (porEsp[sp] || (porEsp[sp] = [])).push(Math.min(g, G * 5));
+      VENDAS = { porEsp, global: G, n: todos.length, em: Date.now() };
+      salvarPref('vendasShiny', VENDAS);
+      log(`✨ vendas de shiny lidas: ${todos.length} vendas, ${Object.keys(porEsp).length} espécies, típico ${G} gemas`);
+      if (statsAberto && statsVista === 'shiny') desenharStats();
+    }
+    // valor de um shiny da espécie (gemas): média das vendas, puxada para o típico quando há poucas vendas
+    function valorEsp(sp) {
+      const G = VENDAS.global || 0;
+      const l = VENDAS.porEsp?.[sp] || [];
+      if (!G) return { gemas: 0, n: 0 };
+      return { gemas: (l.reduce((a, b) => a + b, 0) + 2 * G) / (l.length + 2), n: l.length };
+    }
+
+    function analisarShiny() {
+      const lista = ranking();
+      const ctx = CACHE_RANK?.ctx;
+      if (!lista || !ctx) return null;
+      const sh = ctx.shiny;
+      if (!sh) return { semShiny: true };
+      const preco = Number(sh.bola?.priceGold) || 0;
+      const valor = valorDeShiny();
+      const k = valor.cotacao;
+      // típico: mediana das vendas de shiny; "valioso" = vale pelo menos 2× o típico
+      const piso = VENDAS.global || valor.gemas || 0;
+      const limiar = piso * 2;
+      // farm: a melhor hunt no foco, sem jogar bola (desligue o auto-ball para farmar)
+      const ok = lista.filter((r) => r.risco < 1);
+      const base = ok.length ? ok : lista;
+      const topXp = base.reduce((m, r) => (r.xph > m.xph ? r : m), base[0]);
+      const topOuro = base.reduce((m, r) => (r.ouroh > m.ouroh ? r : m), base[0]);
+      const opcoes = base
+        .filter((r) => r.shinyh > 0)
+        .map((r) => {
+          const horas = 1 / r.shinyh;
+          const bolasH = r.kph * preco;
+          const ouroLiq = r.ouroh - bolasH;
+          const perdaOuroH = Math.max(0, topOuro.ouroh - ouroLiq);
+          const perdaXpH = Math.max(0, topXp.xph - r.xph);
+          const esp = (r.shinyEsp || [])
+            .filter((x) => x.h > 0)
+            .map((x) => {
+              const p = valorEsp(x.sp);
+              return { sp: x.sp, h: x.h, gemas: p.gemas, n: p.n, nome: CAT.esp.get(Number(x.sp))?.name || `#${x.sp}` };
+            });
+          const gemasH = esp.reduce((s, x) => s + x.h * (x.gemas || piso), 0);
+          const valiosoH = limiar ? esp.filter((x) => x.gemas >= limiar).reduce((s, x) => s + x.h, 0) : 0;
+          const top = esp.filter((x) => x.gemas).sort((a, b) => b.gemas - a.gemas)[0] || null;
+          const valorOuroH = gemasH * k;
+          return {
+            r,
+            horas,
+            p24: 1 - Math.exp(-24 * r.shinyh),
+            bolasH,
+            ouroLiq,
+            esp,
+            gemasH,
+            gemasMedio: r.shinyh ? gemasH / r.shinyh : 0,
+            valiosoH,
+            horasValioso: valiosoH > 0 ? 1 / valiosoH : Infinity,
+            p24Valioso: 1 - Math.exp(-24 * valiosoH),
+            top,
+            valorOuroH,
+            ganhoTotalH: ouroLiq + valorOuroH,
+            ouroPorShiny: perdaOuroH * horas,
+            xpPorShiny: perdaXpH * horas,
+            horasXpPorShiny: topXp.xph > 0 ? (perdaXpH * horas) / topXp.xph : 0,
+            perdaXpH,
+          };
+        })
+        // o que mais rende em valor de shiny por hora; sem preços, o que dá shiny mais rápido
+        .sort((a, b) => (b.gemasH - a.gemasH) || (b.r.shinyh - a.r.shinyh) || (a.ouroPorShiny - b.ouroPorShiny))
+        .slice(0, 15);
+      const melhor = opcoes[0] || null;
+      const maisRapidoValioso = opcoes.filter((o) => o.valiosoH > 0).sort((a, b) => b.valiosoH - a.valiosoH)[0] || null;
+      const cenarios = melhor
+        ? [
+            { rot: 'Agora', mult: 1 },
+            { rot: '+ Shiny Boost', mult: sh.boostLoja > 1 ? 1 : 2 },
+            { rot: '+ Capture Boost', mult: sh.boostCapLoja > 1 ? 1 : 2 },
+            { rot: '+ os dois', mult: (sh.boostLoja > 1 ? 1 : 2) * (sh.boostCapLoja > 1 ? 1 : 2) },
+          ].map((c) => ({
+            ...c,
+            horas: melhor.horas / c.mult,
+            horasValioso: melhor.horasValioso / c.mult,
+            valorOuroH: melhor.valorOuroH * c.mult,
+            horasXp: melhor.horasXpPorShiny / c.mult,
+          }))
+        : [];
+      return { sh, preco, opcoes, melhor, maisRapidoValioso, topXp, topOuro, cenarios, valor, piso, limiar, nEsp: Object.keys(VENDAS.porEsp || {}).length, nVendas: VENDAS.n, vendasEm: VENDAS.em };
+    }
+
     // ───────────── 4. Ações no jogo ─────────────
     const nivelTreinador = () => D.estado?.level || num($('#tr-level')?.textContent);
     const huntAtual = () => ($('#hud-hunt')?.textContent || '').split('·')[0].trim();
-    const slugAtual = () => D.estado?.huntSlug || null;
+    const slugAtual = () => (D.estado?.noCentro ? null : D.estado?.huntSlug || null);
 
-    function podeAgir() {
-      if (CONFIG.pausado) return false;
-      if (visivel($('#sessao-tomada'))) return false;
-      if (!$('#hud-hunt')) return false;
+    // Por que não dá para trocar de hunt agora (null = pode).
+    function motivoBloqueio() {
+      if (CONFIG.pausado) return 'pausado';
+      if (visivel($('#sessao-tomada'))) return 'conta aberta em outro lugar';
+      if (!$('#hud-hunt')) return 'jogo carregando';
       const bloqueios = $$('#hunt-saida *').filter((b) => visivel(b) && /Abandonar arena|Sair da Torre/i.test(b.textContent));
-      if (bloqueios.length) return false;
-      if (visivel($('#modal-corpo'))) return false;
-      if (visivel($('#confirmar'))) return false;
-      return true;
+      if (bloqueios.length) return 'na arena/torre';
+      if (visivel($('#modal-corpo'))) return 'feche a janela do jogo';
+      if (visivel($('#confirmar'))) return 'feche a caixa de confirmação';
+      return null;
     }
+    const podeAgir = () => !motivoBloqueio();
 
     async function abrirMapaEmLista() {
       $('button[data-modal="mapa"]')?.click();
@@ -1420,11 +2015,14 @@
     // Três passos, do mais barato ao mais caro: brecha natural → combate pausado pela
     // caixa "Desistir?" (cancelada) → desistência de verdade (só se desistirSeTravar).
     async function clicarNaArea(alvo) {
-      if (await tentarTrocar(alvo, CONFIG.tentativasTroca)) return true;
+      const r1 = await tentarTrocar(alvo, CONFIG.tentativasTroca);
+      if (r1 === true) return true;
+      // hunt que não está no Mapa (ou Mapa que não abriu): não adianta pausar nem desistir do combate
+      if (r1 === 'sem-hunt') return false;
       log(`sem brecha após ${CONFIG.tentativasTroca} tentativas — tentando trocar com o combate pausado`);
       if (await abrirCaixaDesistir()) {
         await sleep(3000);
-        const ok = await tentarTrocar(alvo, 2, true);
+        const ok = (await tentarTrocar(alvo, 2, true)) === true;
         if (visivel($('#confirmar'))) $('#confirmar-nao')?.click();
         await sleep(500);
         if (ok || chegou(alvo)) {
@@ -1435,7 +2033,7 @@
       if (!CONFIG.desistirSeTravar) return false;
       log('não deu — desistindo do combate para trocar (−10% do XP do nível)');
       if (!(await desistirEIrAoCentro())) return false;
-      return tentarTrocar(alvo, 5);
+      return (await tentarTrocar(alvo, 5)) === true;
     }
 
     async function abrirCaixaDesistir() {
@@ -1479,6 +2077,29 @@
       return true;
     }
 
+    // Procura a hunt no Mapa (lista). A região do Mapa vem do nível da hunt (ex.: Slugma Nv 230 fica em
+    // Johto), que nem sempre é a "area" dos dados: começa pela indicada e passa pelas outras.
+    async function acharNoMapa(alvo) {
+      const linha = () =>
+        alvo.slug
+          ? $(`#ml-corpo button.ml-linha[data-slug="${alvo.slug}"]`)
+          : $$('#ml-corpo button.ml-linha').find(
+              (r) => r.getAttribute('aria-disabled') !== 'true' && norm($('.ml-nome', r)?.textContent) === norm(alvo.nome)
+            );
+      const regs = $$('.mapa-reg-bt').map((b) => b.dataset.regiao);
+      const ordem = [alvo.regiao, ...regs.filter((r) => r !== alvo.regiao)].filter(Boolean);
+      for (const reg of ordem) {
+        const bt = $(`.mapa-reg-bt[data-regiao="${reg}"]`);
+        if (bt && !bt.classList.contains('on')) {
+          bt.click();
+          await sleep(800);
+        }
+        const row = linha();
+        if (row) return row;
+      }
+      return null;
+    }
+
     async function tentarTrocar(alvo, maxTentativas, caixaAberta = false) {
       if (!caixaAberta) {
         fecharMapa();
@@ -1487,20 +2108,11 @@
       for (let tentativa = 1; tentativa <= maxTentativas; tentativa++) {
         if (CONFIG.pausado || visivel($('#sessao-tomada'))) return false;
         if (!caixaAberta && visivel($('#confirmar'))) return false;
-        if (!(await abrirMapaEmLista())) return false;
-        const regBt = $(`.mapa-reg-bt[data-regiao="${alvo.regiao}"]`);
-        if (regBt && !regBt.classList.contains('on')) {
-          regBt.click();
-          await sleep(800);
-        }
-        const row = alvo.slug
-          ? $(`#ml-corpo button.ml-linha[data-slug="${alvo.slug}"]`)
-          : $$('#ml-corpo button.ml-linha').find(
-              (r) => r.getAttribute('aria-disabled') !== 'true' && norm($('.ml-nome', r)?.textContent) === norm(alvo.nome)
-            );
+        if (!(await abrirMapaEmLista())) return 'sem-hunt';
+        const row = await acharNoMapa(alvo);
         if (!row) {
-          log(`não achei "${alvo.nome}" (${alvo.regiao}) no Mapa`);
-          return false;
+          log(`não achei "${alvo.nome}" em nenhuma região do Mapa`);
+          return 'sem-hunt';
         }
         for (const t of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
           row.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0 }));
@@ -1572,6 +2184,9 @@
     let pendente = null;
     let ultimoNivel = null;
     let ultimaChecagem = 0;
+    // checagem que ficou devendo (bloqueada ou troca que falhou): tenta de novo sozinha
+    let aguardando = null;
+    let proximaTentativa = 0;
 
     async function obterRanking() {
       if (CONFIG.fonte === 'extensao') {
@@ -1599,7 +2214,15 @@
         pendente = motivo;
         return;
       }
-      if (!podeAgir()) return;
+      const bloqueio = motivoBloqueio();
+      if (bloqueio) {
+        if (aguardando !== motivo) log(`não dá para trocar agora (${bloqueio}) — tento de novo sozinho`);
+        aguardando = motivo;
+        proximaTentativa = 0;
+        if (bloqueio !== 'pausado') atualizarBarra(`⏳ ${bloqueio}`);
+        return;
+      }
+      aguardando = null;
       rodando = true;
       ultimaChecagem = Date.now();
       try {
@@ -1619,11 +2242,17 @@
         }
         log(`trocando para ${melhor.nome}…`);
         const ok = await clicarNaArea({ slug: melhor.slug, nome: melhor.nome, regiao: melhor.area });
-        log(ok ? `✓ agora caçando ${melhor.nome}` : '✗ não consegui trocar, tento de novo depois');
-        if (!ok) fecharMapa();
+        log(ok ? `✓ agora caçando ${melhor.nome}` : '✗ não consegui trocar — tento de novo em 1 min');
+        if (!ok) {
+          fecharMapa();
+          aguardando = 'nova tentativa';
+          proximaTentativa = Date.now() + 60_000;
+        }
       } catch (e) {
         log('erro', e);
         fecharMapa();
+        aguardando = 'nova tentativa';
+        proximaTentativa = Date.now() + 60_000;
       } finally {
         rodando = false;
         if (pendente) {
@@ -2026,7 +2655,9 @@
           ${ab('hunts', 'Hunts', 'Ranking das hunts para o pokémon ativo')}
           ${ab('time', '🔁 Meu time', 'Qual pokémon seu rende mais (e onde)')}
           ${ab('prey', '★ Prey', 'Qual espécie escolher nas cartelas e se vale roletar de novo')}
-          ${ab('shiny', '✨ Shiny & Fragmentos', 'Chance de shiny e de Fragmento de Ovo Shiny numa hunt à sua escolha, e qual bola usar')}
+          ${ab('upg', '🔧 Upgrades', 'O que deixa o seu pokémon mais forte: Mega, Z-Move, AoE e refino')}
+          ${ab('shiny', '✨ Shiny Hunt', 'Onde caçar shiny e se vale mais do que farmar XP/ouro')}
+          ${ab('shinyfrag', '🥚 Shiny & Fragmentos', 'Chance de shiny e de Fragmento de Ovo Shiny numa hunt à sua escolha, e qual bola usar')}
           ${ab('medido', '📦 Medido', 'O que aconteceu de verdade: shinies, capturas, bolas e drops por hunt')}
           ${ab('triagem', '🧺 Manter ou vender?', 'Quais pokémon seus vale manter, evoluir, anunciar ou vender no NPC')}
           ${ab('refino', '💠 Plano de refino', 'Em qual status colocar as pedras de refino, para qualquer pokémon seu')}
@@ -2631,6 +3262,7 @@
       pk.id = p.id;
       pk.tmElemental = f.tmElemental ?? null;
       pk.tmFisico = f.tmFisico ?? null;
+      pk.tmAoe = f.tmAoe ?? null;
       const ctx = contexto(pk);
       if (!ctx) return null;
       if (!hunts) return melhorHuntDo(ctx);
@@ -2823,7 +3455,7 @@
       const E = D.estado;
       const M = CAT.mods;
       const pkF = pkPelaFormula(p);
-      const ctx = pkF ? contexto({ ...pkF, tmElemental: p.tmElemental ?? null, tmFisico: p.tmFisico ?? null }) : null;
+      const ctx = pkF ? contexto({ ...pkF, tmElemental: p.tmElemental ?? null, tmFisico: p.tmFisico ?? null, tmAoe: p.tmAoe ?? null }) : null;
       if (!ctx) return { p, erro: 'Não consegui montar este pokémon pela fórmula do jogo.' };
       // as hunts que importam para ele: as 10 que mais rendem dentro do seu risco máximo e as 5 melhores acima dele
       // (HP/Defesa podem baixar o risco e liberar essas)
@@ -3162,7 +3794,7 @@
       if (I.shiny?.de) {
         shiny = `<div style="${CARD}"><b>✨ Para shiny</b> · trocar <b>${esc(I.shiny.de.b.nome)}</b> por <b>${esc(I.shiny.para.b.nome)}</b> gasta ${Math.round(I.shiny.eco * 100)}% menos ouro por shiny${
           I.shiny.para.shH < I.shiny.de.shH ? ', mas o shiny demora mais' : ''
-        }. Detalhes na aba ✨ Shiny & Fragmentos.</div>`;
+        }. Detalhes na aba 🥚 Shiny & Fragmentos.</div>`;
       } else if (I.shiny?.ok) {
         shiny = `<div style="${CARD}"><b>✨ Para shiny</b> · a bola que gasta menos ouro por shiny aqui é a <b>${esc(I.shiny.ok.b.nome)}</b>${I.shiny.mais && I.shiny.mais !== I.shiny.ok ? `; a que tira shiny mais rápido é a ${esc(I.shiny.mais.b.nome)}` : ''}.</div>`;
       }
@@ -3215,7 +3847,7 @@
       mercado: { ic: '💰', rot: 'Anunciar no Mercado', cor: '#93c5fd' },
       npc: { ic: '🔻', rot: 'Vender no NPC', cor: '#ff8a8a' },
     };
-    const mediana = (l) => {
+    const medianaOuNull = (l) => {
       if (!l.length) return null;
       const s = l.slice().sort((a, b) => a - b);
       const m = s.length >> 1;
@@ -3276,7 +3908,7 @@
         try { naoAnuncia = M.nota?.motivoNaoAnunciavel ? M.nota.motivoNaoAnunciavel(pk, { get: buscar }) : 'nota'; } catch {}
         const lista = anunciosPorEsp.get(Number(pk.speciesId)) || [];
         const parecidos = nota == null ? lista : lista.filter((x) => x.nota == null || Math.abs(x.nota - nota) <= 0.5);
-        const ref = mediana(parecidos.map((x) => x.preco));
+        const ref = medianaOuNull(parecidos.map((x) => x.preco));
         return {
           pk,
           nota,
@@ -3734,6 +4366,234 @@
         </div>`;
     }
 
+    // ✨ Shiny Hunt
+    let retryShiny = 0;
+    function htmlShiny() {
+      if (atualizarPrecosShiny() === 'ocupado' && !retryShiny) {
+        retryShiny = setTimeout(() => {
+          retryShiny = 0;
+          if (statsAberto && statsVista === 'shiny') desenharStats();
+        }, 5000);
+      }
+      const a = analisarShiny();
+      if (!a) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      if (a.semShiny) return `<div style="padding:16px">O jogo não mandou a chance de shiny.</div>`;
+      const { sh, melhor, topXp, topOuro, valor, limiar } = a;
+      const k = valor.cotacao;
+      const focoOuro = CONFIG.criterio === 'ouro';
+      const pct = (p) => `${(p * 100).toLocaleString('pt-BR', { maximumFractionDigits: p < 0.1 ? 1 : 0 })}%`;
+      const gem = (g) => `${fmt(g)} 💠`;
+      const emOuro = (g) => (k && g ? ` <small style="color:${COR.dim}">≈ ${fmt(g * k)}</small>` : '');
+      const th = `text-align:right;padding:4px 6px;font-weight:600;color:${COR.dim}`;
+      const td = 'text-align:right;padding:4px 6px;white-space:nowrap';
+      const agora = Date.now();
+      const chip = (f) => {
+        const on = f.ate > agora;
+        return `<span style="display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;border-radius:10px;font-size:11px;background:${on ? '#16a34a33' : '#ffffff0d'};color:${on ? '#86efac' : COR.dim};border:1px solid ${on ? '#16a34a88' : '#ffffff1a'}">${on ? '●' : '○'} ${esc(f.nome)} ×${String(f.mult).replace('.', ',')}${on ? ` · ${fmtTempo((f.ate - agora) / 3_600_000)}` : ''}</span>`;
+      };
+      const bolaTxt = sh.bola
+        ? `${esc(sh.bola.nome)} (×${sh.bola.catchRate}${a.preco ? ` · ${fmt(a.preco)} de ouro cada` : ' · comprada com 💎'})${sh.auto ? '' : ' — <span style="color:#fcd34d">auto-ball desligado: a conta supõe que você joga a bola em todo selvagem</span>'}`
+        : '<span style="color:#ff8a8a">sem pokebola — sem arremesso não existe shiny</span>';
+      const status = `
+        <div style="${CARD}">
+          <b style="font-size:13px">Sua chance agora</b>
+          <div style="margin-top:6px">Shiny: <b>1 em ${fmt(1 / sh.chance)}</b> por arremesso${sh.boostCap > 1 ? ` · chance da bola ×${String(Math.round(sh.boostCap * 100) / 100).replace('.', ',')}` : ''} · bola: ${bolaTxt}</div>
+          <div style="margin-top:6px">${sh.fontes.map(chip).join('')}</div>
+        </div>`;
+      if (!melhor) return status + `<div style="padding:12px 16px;color:${COR.dim}">Nenhuma hunt liberada com espécie que tenha shiny (a Outland não tem).</div>`;
+
+      const precos = a.nVendas
+        ? `Valores das vendas reais de shiny no Mercado: ${a.nVendas} vendas de ${a.nEsp} espécies nos últimos dias (shiny típico: ${gem(a.piso)})${k ? ` · 1 💠 ≈ ${fmt(k)} de ouro` : ''} · atualizado ${fmtTempo((agora - a.vendasEm) / 3_600_000)} atrás. Espécie com poucas vendas puxa para o típico. "Valioso" = vale ${gem(limiar)} ou mais (2× o típico).`
+        : 'Lendo no Mercado as vendas de shiny dos últimos dias… (uns 45 segundos)';
+
+      // veredito
+      const r = melhor.r;
+      const farm = focoOuro ? topOuro : topXp;
+      const especiesTxt = melhor.esp
+        .slice()
+        .sort((x, y) => y.gemas - x.gemas)
+        .map((x) => `${esc(x.nome)} ${x.gemas ? gem(x.gemas) : '—'} <small style="color:${COR.dim}">(${pct(x.h / r.shinyh)} dos shinies · ${x.n} venda${x.n === 1 ? '' : 's'})</small>`)
+        .join(' · ');
+      let conta;
+      if (focoOuro) {
+        const vale = melhor.ganhoTotalH >= topOuro.ouroh;
+        conta = k
+          ? `Caçando shiny aqui você ganha em média <b>${fmt(melhor.ganhoTotalH)}/h</b> (ouro da hunt − bolas + valor dos shinies) contra <b>${fmt(topOuro.ouroh)}/h</b> farmando ouro na ${esc(topOuro.nome)} → ${vale ? '<b style="color:#7ee08a">✅ vale caçar shiny</b>' : '<b style="color:#ff8a8a">❌ compensa mais farmar</b>'}.`
+          : 'Esperando a cotação gema → ouro para comparar.';
+      } else {
+        conta = `Cada shiny daqui vale em média <b>${gem(melhor.gemasMedio)}</b>${emOuro(melhor.gemasMedio)} e custa <b>~${fmtTempo(melhor.horasXpPorShiny)} do seu farm de XP</b> na ${esc(topXp.nome)}.` +
+          (k && melhor.perdaXpH > 0 ? ` Ou seja: cada 1 h aqui troca ${fmt(melhor.perdaXpH)} de XP por ~${fmt(melhor.valorOuroH)} de ouro em shiny (média).` : '');
+      }
+      const boostAtivo = sh.fontes.some((f) => f.ate > agora);
+      const janela = sh.fontes.filter((f) => f.ate > agora).reduce((m, f) => Math.max(m, f.ate), 0);
+      const dicaJanela = boostAtivo
+        ? `<div style="margin-top:6px">⏳ Boost ativo por mais ${fmtTempo((janela - agora) / 3_600_000)}: chance de pegar pelo menos 1 shiny aqui até acabar = <b>${pct(1 - Math.exp(-((janela - agora) / 3_600_000) * r.shinyh))}</b>.</div>`
+        : `<div style="margin-top:6px;color:${COR.dim}">💡 Com Shiny Boost + Capture Boost ligados, tudo aqui fica ~4× mais rápido (tabela de boosts abaixo).</div>`;
+      const rapido = a.maisRapidoValioso && a.maisRapidoValioso !== melhor
+        ? `<div style="margin-top:6px">⚡ Shiny valioso mais rápido: <b>${esc(a.maisRapidoValioso.r.nome)}</b>, 1 a cada ${fmtIntervalo(a.maisRapidoValioso.horasValioso)} (${pct(a.maisRapidoValioso.p24Valioso)} em 24 h).</div>`
+        : '';
+      const verCard = `
+        <div style="${CARD};border-color:#a855f766">
+          <b style="font-size:13px">Melhor hunt para shiny: ${esc(r.nome)}</b> <small style="color:${COR.dim}">${esc(r.area)} · Nv ${r.nivel} · ${Math.round(r.kph)} abates/h · comparando com o seu farm de ${focoOuro ? 'ouro' : 'XP'} na ${esc(farm.nome)}</small>
+          <div style="margin-top:6px">1 shiny a cada <b>${fmtIntervalo(melhor.horas)}</b> (${pct(melhor.p24)} em 24 h)${limiar ? (melhor.valiosoH > 0 ? ` · 1 <b>valioso</b> a cada <b>${fmtIntervalo(melhor.horasValioso)}</b>` : ' · nenhum shiny valioso nesta hunt') : ''}.</div>
+          <div style="margin-top:4px;font-size:12px">${especiesTxt}</div>
+          <div style="margin-top:6px">${conta}</div>
+          ${rapido}
+          ${dicaJanela}
+          <div style="margin-top:6px;color:${COR.dim};font-size:11px">${precos}</div>
+        </div>`;
+
+      // tabela de hunts (por valor de shiny por hora)
+      const slug = slugAtual();
+      const linhas = a.opcoes
+        .map((o, i) => {
+          const atual = o.r.slug === slug;
+          const dif = focoOuro ? o.ganhoTotalH - topOuro.ouroh : -o.perdaXpH;
+          return `<tr style="${atual ? 'background:#a855f733;' : ''}border-top:1px solid #ffffff14">
+            <td style="${td};color:${COR.dim}">${i + 1}</td>
+            <td style="padding:4px 6px"><b>${esc(o.r.nome)}</b>${atual ? ' <span style="color:#d8b4fe">◀ aqui</span>' : ''}<br><small style="color:${COR.dim}">${o.top ? `top: ${esc(o.top.nome)} ${gem(o.top.gemas)}` : `${esc(o.r.area)} · Nv ${o.r.nivel}`}</small></td>
+            <td style="${td}">${fmtIntervalo(o.horas)}</td>
+            <td style="${td}">${o.valiosoH > 0 ? fmtIntervalo(o.horasValioso) : '<small>—</small>'}</td>
+            <td style="${td}">${o.gemasMedio ? gem(o.gemasMedio) : '—'}</td>
+            <td style="${td};font-weight:700" title="Valor médio de shiny por hora de caça">${k ? fmt(o.valorOuroH) : gem(o.gemasH)}</td>
+            <td style="${td}" title="${focoOuro ? 'Ganho total/h (ouro − bolas + shiny) menos o seu melhor farm de ouro' : 'XP/h que você deixa de ganhar'}">${dif >= 0 ? `<span style="color:#7ee08a">+${fmt(dif)}</span>` : `<span style="color:#ff8a8a">−${fmt(-dif)}</span>`}</td>
+            <td style="${td}">${atual ? '' : `<button data-ir="${esc(o.r.slug)}" style="border:0;border-radius:5px;padding:2px 8px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Trocar para esta hunt agora">ir</button>`}</td>
+          </tr>`;
+        })
+        .join('');
+      const tabela = `
+        <div style="padding:8px 10px 2px"><b>Onde caçar shiny</b> <small style="color:${COR.dim}">(ordenado pelo valor de shiny por hora)</small></div>
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr>
+            <th style="${th}">#</th><th style="${th};text-align:left">Hunt</th><th style="${th}">1 shiny a cada</th><th style="${th}">1 valioso a cada</th>
+            <th style="${th}">Valor médio</th><th style="${th}">Shiny/h ${k ? '(ouro)' : '(💠)'}</th><th style="${th}">vs farm ${focoOuro ? 'ouro/h' : 'XP/h'}</th><th></th>
+          </tr></thead>
+          <tbody>${linhas}</tbody>
+        </table>`;
+
+      const cen = a.cenarios
+        .map(
+          (c) => `<tr style="border-top:1px solid #ffffff14">
+            <td style="padding:4px 6px">${c.rot}${c.mult === 1 && c.rot !== 'Agora' ? ' <small style="color:#86efac">(já ativo)</small>' : ''}</td>
+            <td style="${td}">${fmtIntervalo(c.horas)}</td>
+            <td style="${td}">${Number.isFinite(c.horasValioso) ? fmtIntervalo(c.horasValioso) : '—'}</td>
+            <td style="${td}">${k ? fmt(c.valorOuroH) : '—'}</td>
+          </tr>`
+        )
+        .join('');
+      const tabBoost = `
+        <div style="padding:10px 10px 2px"><b>E com boost?</b> <small style="color:${COR.dim}">na ${esc(r.nome)}</small></div>
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr><th style="${th};text-align:left">Cenário</th><th style="${th}">1 shiny a cada</th><th style="${th}">1 valioso a cada</th><th style="${th}">Shiny/h (ouro)</th></tr></thead>
+          <tbody>${cen}</tbody>
+        </table>`;
+
+      return `${status}${verCard}${tabela}${tabBoost}
+        <div style="padding:8px 10px;color:${COR.dim};font-size:11px">
+          A chance de o shiny aparecer é igual em todas as espécies; muda a chance de a bola fechar (espécies caras e raras são mais difíceis) e quanto o shiny vale.
+          Valor de cada espécie = média do que pagaram pelo shiny dela nos últimos dias (inclui shinies com IV/potência boa; espécie com poucas vendas puxa para o típico).
+          São médias: a sorte varia muito (com 63% de chance sai até o tempo médio). Não conta o Prey de captura nem o Safari.
+          <button data-shiny-atualizar style="margin-left:6px;border:0;border-radius:5px;padding:2px 8px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Ler de novo os preços no Mercado (só leitura)">↻ atualizar preços</button>
+        </div>`;
+    }
+
+    // 🔧 Upgrades
+    // preços dos itens no Mercado (resumo de itens, só leitura): no máximo a cada 6 h
+    let pedidoItensEm = 0;
+    function pedirPrecosItens() {
+      const agora = Date.now();
+      if (agora - (Number(PRECO_ITEM._em) || 0) < 6 * 3_600_000 || agora - pedidoItensEm < 60_000) return;
+      if (visivel($('#modal-corpo'))) return;
+      const ws = D.ws;
+      if (!ws || ws.readyState !== 1) return;
+      pedidoItensEm = agora;
+      try {
+        ws.send(JSON.stringify({ t: 'market.itens' }));
+      } catch {
+        return;
+      }
+      setTimeout(() => {
+        if (statsAberto && statsVista === 'upg') desenharStats();
+      }, 3000);
+    }
+    function htmlUpgrades() {
+      pedirPrecosItens();
+      const u = simularUpgrades();
+      if (!u) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      const { pk, atual, chave, tem } = u;
+      const focoOuro = chave === 'ouroh';
+      const th = `text-align:right;padding:4px 6px;font-weight:600;color:${COR.dim}`;
+      const td = 'text-align:right;padding:4px 6px;white-space:nowrap';
+      const pct = (g) => `${g >= 0 ? '+' : '−'}${Math.abs(Math.round(g * 100))}%`;
+      const corG = (g) => (g >= 0.15 ? '#7ee08a' : g >= 0.03 ? '#bef264' : g > -0.01 ? COR.dim : '#ff8a8a');
+      const ja = [
+        tem.mega ? '✓ já é Mega' : null,
+        tem.z ? `✓ Z-Move ${NOME_TIPO[String(tem.z).toUpperCase()] || tem.z}` : null,
+        tem.aoe ? '✓ disco AoE' : null,
+        Object.values(tem.refino || {}).some((v) => Number(v) > 0)
+          ? `✓ refino ${Object.entries(tem.refino).filter(([, v]) => Number(v) > 0).map(([s, v]) => `${s} +${v}`).join(', ')}`
+          : null,
+      ].filter(Boolean);
+      const cab = `
+        <div style="${CARD}">
+          <b style="font-size:13px">${esc(pk.nome || u.nomeEsp)} · Nv ${pk.level}${pk.potencia ? ' · P' + pk.potencia : ''} · Q ${String(pk.quality ?? '').replace('.', ',')}</b>
+          <div style="margin-top:6px">Hoje: melhor hunt <b>${esc(atual.nome)}</b> · ${fmt(atual.xph)} XP/h · ${fmt(atual.ouroh)} ouro/h${atual.medida ? ' · ● medido' : ''}</div>
+          <div style="margin-top:4px;color:${COR.dim}">${ja.length ? ja.join(' · ') : 'Ainda sem Mega, Z-Move, AoE nem refino.'}${u.semMega ? ' · esta espécie não tem Mega' : ''}</div>
+        </div>`;
+      const melhor = u.linhas.find((l) => l.grupo !== 'combo');
+      const jaDa = u.linhas.find((l) => l.grupo !== 'combo' && l.pode === true && l.ganho > 0.005)
+        || u.linhas.find((l) => l.grupo !== 'combo' && l.compravel && l.ganho > 0.005);
+      const rec = u.rec || {};
+      const mochila = rec.temDados
+        ? `<div style="${CARD}"><b style="font-size:13px">Sua mochila</b>
+            <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px 16px">
+              <span>Fragmentos de Mega${rec.mega?.shiny ? ' Shiny' : ''}: <b>${rec.mega?.frag ?? 0}</b>/${rec.mega?.custo ?? 10}</span>
+              <span>Peças de Z-Move: <b>${rec.z?.pecas ?? 0}</b>/${rec.z?.custo ?? 10}</span>
+              <span>Peças de AoE: <b>${rec.aoe?.pecas ?? 0}</b>/${rec.aoe?.custo ?? 10}</span>
+              <span>${esc(rec.nomePedras || 'pedras')}: <b>${fmt(rec.pedras || 0)}</b></span>
+              <span>Boss Tokens: <b>${rec.tokens ?? 0}</b>${rec.preco?.token ? ` <small style="color:${COR.dim}">(~${fmt(rec.preco.token)} de ouro no Mercado)</small>` : ''}</span>
+              <span>Ouro: <b>${fmt(rec.ouro || 0)}</b></span>
+            </div>
+            <div style="margin-top:4px;color:${COR.dim};font-size:11px">Fragmentos de Mega e peças de Z-Move/AoE caem dos bosses (entrar custa 1 Boss Token, que cai na Outland) e também aparecem no Mercado da Comunidade.</div>
+          </div>`
+        : '';
+      const agoraCard = jaDa
+        ? `<div style="${CARD};border-color:#16a34a88">✅ <b>Dá para fazer agora:</b> ${esc(jaDa.rot)} — <b style="color:${corG(jaDa.ganho)}">${pct(jaDa.ganho)} de ${focoOuro ? 'ouro' : 'XP'}/h</b>. ${esc(jaDa.txt.replace(/^✅ /, ''))}.<div style="margin-top:4px;color:${COR.dim};font-size:11px">Como: ${esc(jaDa.como)}.</div></div>`
+        : rec.temDados
+          ? `<div style="${CARD}">❌ Com o que você tem hoje, nenhum upgrade fecha ainda. O mais perto: ${esc((u.linhas.filter((l) => l.grupo !== 'combo' && l.pode === false).sort((a, b) => b.ganho - a.ganho)[0] || {}).txt || '—')}.</div>`
+          : '';
+      const dica = melhor
+        ? `<div style="${CARD};border-color:#a855f766">💡 O que mais rende (tendo o material): <b>${esc(melhor.rot)}</b> — <b style="color:${corG(melhor.ganho)}">${pct(melhor.ganho)} de ${focoOuro ? 'ouro' : 'XP'}/h</b>${melhor.r.nome !== atual.nome ? ` (e a melhor hunt passa a ser ${esc(melhor.r.nome)})` : ''}.${melhor.estimativa ? ' <small style="color:#fcd34d">(estimativa)</small>' : ''}<div style="margin-top:4px;color:${COR.dim};font-size:11px">Como conseguir: ${esc(melhor.como)}.</div></div>`
+        : `<div style="${CARD}">Nada a simular: este pokémon já tem tudo.</div>`;
+      const linhas = u.linhas
+        .map(
+          (l) => `<tr style="border-top:1px solid #ffffff14${l.grupo === 'combo' ? ';background:#ffffff08' : ''}">
+            <td style="padding:4px 6px"><b>${esc(l.rot)}</b>${l.estimativa ? ' <small style="color:#fcd34d" title="Depende de quantos selvagens ficam juntos; a extensão supõe ' + AOE_ALVOS + ' por golpe">≈</small>' : ''}${l.tiposNovos ? `<br><small style="color:${COR.dim}">vira ${esc(l.tiposNovos.map((t) => NOME_TIPO[t] || t).join('/'))}</small>` : ''}<br><small style="color:${COR.dim}">${esc(l.como)}</small></td>
+            <td style="padding:4px 6px"><small>${esc(l.r.nome)}</small><br><small style="color:${COR.dim}">mata em ${l.r.tKill < 1 ? '&lt;1' : l.r.tKill.toFixed(1).replace('.', ',')} s · ${Math.round(l.r.kph)}/h</small></td>
+            <td style="${td}${!focoOuro ? ';font-weight:700' : ''}">${fmt(l.r.xph)}</td>
+            <td style="${td}${focoOuro ? ';font-weight:700' : ''}">${fmt(l.r.ouroh)}</td>
+            <td style="${td};color:${corG(l.ganho)};font-weight:700">${pct(l.ganho)}</td>
+            <td style="padding:4px 6px;font-size:11px;color:${l.pode ? '#86efac' : l.pode === false ? '#fca5a5' : COR.dim}">${esc(l.txt || '')}</td>
+          </tr>`
+        )
+        .join('');
+      return `${cab}${mochila}${agoraCard}${dica}
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr>
+            <th style="${th};text-align:left">Upgrade</th><th style="${th};text-align:left">Melhor hunt com ele</th>
+            <th style="${th}">XP/h</th><th style="${th}">Ouro/h</th><th style="${th}">Ganho</th><th style="${th};text-align:left">Dá agora?</th>
+          </tr></thead>
+          <tbody>${linhas}</tbody>
+        </table>
+        <div style="padding:8px 10px;color:${COR.dim};font-size:11px">
+          Mesma conta das outras abas, com o seu pokémon de verdade (nível, IV, qualidade, potência) e as medidas ● onde você já caçou.
+          Mega: bases, tipos e golpes da forma Mega; mantém nível, IV, potência, qualidade e refino.
+          Z-Move: poder ${Z_POWER} a cada ${Z_CD_S} s (a área 3×3 não entra na conta, então é por baixo).
+          ≈ AoE: supõe ${AOE_ALVOS} selvagens atingidos por golpe; o ganho real depende de quantos ficam juntos (depois de caçar com ele, o ● medido corrige).
+          Refino (ficha do pokémon → Refinar stats-base): +1 permanente no stat-base por degrau; custo total de +N = 500 × N³ pedras do tipo do pokémon (+1 = 500, +3 = 13,5 mil, +5 = 62,5 mil, +10 = 500 mil).
+        </div>`;
+    }
+
     function desenharStats() {
       const el = document.getElementById('autohunt-stats');
       if (!el || !statsAberto) return;
@@ -3792,7 +4652,7 @@
         </div>
         ${abasStatsHtml()}
         ${statsVista !== 'hunts'
-          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShinyFrag(lista, ctx) : statsVista === 'medido' ? htmlMedido(lista, ctx) : statsVista === 'triagem' ? htmlTriagem() : statsVista === 'investir' ? htmlInvestir() : statsVista === 'refino' ? htmlRefino() : htmlHistorico()}</div>`
+          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShiny() : statsVista === 'upg' ? htmlUpgrades() : statsVista === 'shinyfrag' ? htmlShinyFrag(lista, ctx) : statsVista === 'medido' ? htmlMedido(lista, ctx) : statsVista === 'triagem' ? htmlTriagem() : statsVista === 'investir' ? htmlInvestir() : statsVista === 'refino' ? htmlRefino() : htmlHistorico()}</div>`
           : `${metasHtml(lista)}
         <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14">
           <label title="Quantas vezes tentar trocar de hunt esperando uma brecha sem combate (~3 s cada) antes de pausar o combate / desistir">
@@ -3841,6 +4701,10 @@
           })
       );
       ligarGraficos(el);
+      (el.querySelector('[data-shiny-atualizar]') || {}).onclick = (e) => {
+        e.target.textContent = '…';
+        if (atualizarPrecosShiny(true) === 'ocupado') e.target.textContent = 'feche as janelas do jogo';
+      };
       (el.querySelector('[data-hist-limpar]') || {}).onclick = () => {
         if (!confirm('Apagar todo o histórico salvo do AutoHunt?')) return;
         HIST = { dias: {} };
@@ -4507,6 +5371,8 @@
           ultimoNivel = nv;
           CACHE_RANK = null;
           checar('subiu de nível');
+        } else if (aguardando && Date.now() >= proximaTentativa) {
+          checar(aguardando);
         } else if (Date.now() - ultimaChecagem > CONFIG.checarACadaMin * 60_000) {
           checar('checagem periódica');
         }

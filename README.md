@@ -20,7 +20,9 @@ troca de hunt sozinha quando você sobe de nível e repõe bolas, poções e rev
 - ● **Medido** — onde você já caçou, o ranking usa os abates/h reais em vez da estimativa.
 - ✨ **Shiny** — tempo médio para capturar um shiny em cada hunt, com a bola do seu auto-ball, o Shiny Boost
   e o Capture Boost (a mesma conta da coluna "Capturar shiny" da Pokedex), e qual hunt rende mais shiny.
-- 🥚 **Shiny & Fragmentos** — escolha qualquer hunt e veja a chance por abate de ver e de capturar shiny
+  A aba ✨ Shiny Hunt diz quanto cada shiny custa em ouro e em horas de farm de XP, compara com o preço de um
+  shiny no Mercado e mostra quanto os boosts (Loja, Kick, Twitch) encurtam a espera.
+- 🥚 **Shiny & Fragmentos** (aba própria) — escolha qualquer hunt e veja a chance por abate de ver e de capturar shiny
   (por espécie), a chance do Fragmento de Ovo Shiny (regra do próprio jogo), a probabilidade de conseguir
   em 1h, 8h, 1 dia, 7 dias, 30 dias ou no período que você digitar, o tempo médio / 50% / 90% até o
   próximo shiny e até o próximo Ovo Shiny (contando os fragmentos que você já tem) e as suas hunts
