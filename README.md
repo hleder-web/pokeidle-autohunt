@@ -3,7 +3,9 @@
 Extensão para o [PokeIdle](https://pokeidle.io/app) que mostra a melhor hunt para o seu pokémon,
 troca de hunt sozinha quando você sobe de nível e repõe bolas, poções e revives no Market.
 
-![Painel "Onde caçar?"](publicacao/capturas/1-onde-cacar.png)
+<img src="publicacao/capturas/abas/01-onde-cacar.png" alt="Painel Onde caçar?" width="780">
+
+Veja todas as abas em [Prints](#prints).
 
 ## O que faz
 
@@ -46,15 +48,39 @@ troca de hunt sozinha quando você sobe de nível e repõe bolas, poções e rev
 - 💠 **Plano de refino** — escolha qualquer pokémon seu e veja quais golpes usam o Ataque e quais usam o
   Ataque Esp., quanto cada status rende a mais com +1, +3, +5 e +10 degraus (e quantas pedras custa), quanto
   HP/Defesa baixam o risco e onde pôr as pedras que você já tem, um degrau por vez no que rende mais por pedra.
+- 🔧 **Upgrades** — para o pokémon ativo: quanto de XP/h e ouro/h ganha com Mega, Z-Move (TM Elemental),
+  Disco AoE e refino, um por um e tudo junto, e qual passa a ser a melhor hunt com cada um. Mostra o que você
+  tem na mochila (fragmentos de Mega, peças de Z-Move/AoE, pedras do tipo, Boss Tokens), se já dá para fazer
+  cada upgrade e, se não der, quanto falta e quanto custaria no Mercado.
 - ⚡ **Z-Move no cálculo** — pokémon com TM Elemental agora têm o Z-Move contado no tempo de abate.
 - 📈 **Histórico** — XP, ouro, XP do pokémon, abates e pokémon novos por dia e por hunt, com a comparação da
   semana (fica salvo no navegador por 30 dias).
 - 💰 **Vale comprar?** — avalia os pokémon que aparecem no Mercado do jogo: melhor hunt para cada um, quanto
   rende a mais que o seu e em quanto tempo a compra se paga.
 - 🛒 **Auto compra** — repõe bolas, poções e revives quando o estoque fica abaixo do mínimo, sem gastar a
-  reserva de ouro. Só ouro do jogo. Vem desligada.
+  reserva de ouro. Só ouro do jogo. Vem desligada. Compra primeiro poções, depois revives e por último bolas.
+  Com **Poções por custo-benefício**, compra só a poção que custa menos ouro por HP curado de verdade no seu
+  pokémon ativo (conta o HP dele e o limiar do "Usar Poções") e, se você quiser, põe essa poção em 1º na fila do jogo.
+- 📺 **Lives** — quais streamers oficiais do jogo (Twitch e Kick) estão ao vivo, com link, se a sua conta está
+  vinculada, até quando vai cada bônus ativo e quanto custa cada resgate.
+- 🔋 **ULTRA** — liga e desliga o Modo ULTRA Economia do jogo pela barra. A barra continua à vista, e o AutoHunt
+  sai do ULTRA por um instante quando precisa trocar de hunt ou comprar.
+- 🐢 **Menos animações** — o jogo passa a ver o "reduzir movimento" ligado e desliga as animações contínuas.
 
 Sem cadastro, sem servidor, sem coleta de dados e sem permissões: roda só em `pokeidle.io/app`.
+
+## Prints
+
+Todas as abas ficam no painel 📊 **Onde caçar?** (botão 📊 da barra do AutoHunt).
+
+| | |
+|---|---|
+| **Hunts** — ranking de XP/h, ouro/h, risco e shiny<br><img src="publicacao/capturas/abas/01-onde-cacar.png" width="400"> | **🔁 Meu time** — qual pokémon seu rende mais<br><img src="publicacao/capturas/abas/02-meu-time.png" width="400"> |
+| **★ Prey** — qual espécie escolher nas cartelas<br><img src="publicacao/capturas/abas/03-prey.png" width="400"> | **🔧 Upgrades** — Mega, Z-Move, AoE e refino<br><img src="publicacao/capturas/abas/04-upgrades.png" width="400"> |
+| **✨ Shiny Hunt** — custo de cada shiny<br><img src="publicacao/capturas/abas/05-shiny-hunt.png" width="400"> | **🥚 Shiny & Fragmentos** — chances por hunt e bola<br><img src="publicacao/capturas/abas/06-shiny-fragmentos.png" width="400"> |
+| **📦 Medido** — abates, capturas e drops reais<br><img src="publicacao/capturas/abas/07-medido.png" width="400"> | **🧺 Manter ou vender?** — sugestão para cada pokémon<br><img src="publicacao/capturas/abas/08-manter-ou-vender.png" width="400"> |
+| **💠 Plano de refino** — onde pôr as pedras<br><img src="publicacao/capturas/abas/09-plano-de-refino.png" width="400"> | **💸 Onde investir?** — o que rende mais por ouro<br><img src="publicacao/capturas/abas/10-onde-investir.png" width="400"> |
+| **📈 Histórico** — nível, XP e ouro ao longo do tempo<br><img src="publicacao/capturas/abas/11-historico.png" width="400"> | |
 
 ## Instalar
 
@@ -88,3 +114,6 @@ https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777
 ## Licença
 
 [MIT](LICENSE)
+
+Menos animações, ULTRA e o custo-benefício das poções foram adaptados do
+[PokeIdle Deck](https://github.com/darlanhms/pokeidleDeck) (MIT, © Darlan H.).

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "barra",
+  "description": "Só a barra do deck (páginas locais) fala com o app; as páginas do jogo não têm acesso.",
+  "webviews": ["ui"],
+  "permissions": ["core:default"]
+}

@@ -1,0 +1,16 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #1e1428; color: #e9d5ff; font: 600 13px system-ui, sans-serif; overflow: hidden; user-select: none; }
+.barra { display: flex; align-items: center; gap: 6px; height: 42px; padding: 0 8px; border-bottom: 1px solid #a855f7; }
+.marca { margin-right: 4px; white-space: nowrap; }
+.contas { display: flex; gap: 4px; overflow-x: auto; min-width: 0; }
+button { border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; background: #3b2a4a; color: #e9d5ff; white-space: nowrap; }
+button:hover { background: #4c3760; }
+button.on { background: #a855f7; color: #fff; }
+.conta { display: flex; align-items: center; gap: 6px; }
+.conta .pt { width: 8px; height: 8px; border-radius: 50%; background: #6b5a7a; }
+.conta .pt.pronto { background: #86efac; }
+.conta .pt.carregando { background: #fcd34d; }
+.conta .mais { padding: 0 2px 0 6px; opacity: .7; }
+.esp { flex: 1; }
+.grupo { display: flex; gap: 2px; }
+.perigo { color: #fca5a5; }

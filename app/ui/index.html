@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>AutoHunt Deck</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="barra">
+    <span class="marca" title="AutoHunt Deck">🎯 Deck</span>
+    <div id="contas" class="contas"></div>
+    <button id="nova" title="Abrir mais uma conta (até 4)">＋ Conta</button>
+    <span class="esp"></span>
+    <div class="grupo" id="acoes" title="Opções da conta em foco (a destacada)">
+      <button data-acao="renomear" title="Renomear a conta em foco">✎</button>
+      <button data-acao="recarregar" title="Recarregar o jogo nesta conta">↻</button>
+      <button data-acao="esq" title="Mover para a esquerda">◀</button>
+      <button data-acao="dir" title="Mover para a direita">▶</button>
+      <button data-acao="remover" class="perigo" title="Remover esta conta do deck">✕</button>
+    </div>
+    <div class="grupo" title="Como mostrar as contas">
+      <button data-layout="grade" title="Todas as contas à vista">▦ Grade</button>
+      <button data-layout="uma" title="Só a conta em foco; troque pelas abas">▭ Uma</button>
+    </div>
+  </div>
+  <script src="main.js"></script>
+</body>
+</html>

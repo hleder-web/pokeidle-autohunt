@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.17.1
+// @version      2.18.0
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.17.1';
+    const VERSAO = '2.18.0';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -111,7 +111,74 @@
       regrasCompra: lerPref('regrasCompra', {}),
       // De quanto em quanto tempo conferir o estoque.
       checarCompraSeg: 60,
+      // Poções por custo-benefício: compra só a que custa menos ouro por HP curado de verdade no ativo.
+      pocaoCB: lerPref('pocaoCB', false),
+      // Põe essa poção em 1º na fila do "Usar Poções" do jogo (muda as suas Automações).
+      pocaoPrimeira: lerPref('pocaoPrimeira', false),
+      // Menos animações: o jogo passa a ver o "reduzir movimento" ligado.
+      menosAnimacoes: lerPref('menosAnimacoes', false),
     };
+
+    // ───────────── 0. Menos animações ─────────────
+    // Adaptado do PokeIdle Deck (github.com/darlanhms/pokeidleDeck, MIT, © Darlan H.): o jogo lê o
+    // "prefers-reduced-motion" pelo matchMedia e por regras @media do CSS; as duas coisas são trocadas.
+    const MOVIMENTO = (() => {
+      const REDUZ = /prefers-reduced-motion\s*:\s*reduce/;
+      const SEM_PREF = /prefers-reduced-motion\s*:\s*no-preference/;
+      const original = new WeakMap();
+      const mmNativo = window.matchMedia.bind(window);
+      window.matchMedia = function matchMedia(q) {
+        const lista = mmNativo(q);
+        const txt = String(q);
+        const querReduz = REDUZ.test(txt);
+        if (!querReduz && !SEM_PREF.test(txt)) return lista;
+        return new Proxy(lista, {
+          get(alvo, prop) {
+            const on = CONFIG.menosAnimacoes;
+            if (prop === 'matches') return querReduz ? on || alvo.matches : !on && alvo.matches;
+            const v = Reflect.get(alvo, prop, alvo);
+            return typeof v === 'function' ? v.bind(alvo) : v;
+          },
+        });
+      };
+      function reescrever(regras) {
+        for (const r of regras) {
+          if (typeof CSSMediaRule !== 'undefined' && r instanceof CSSMediaRule) {
+            const txt = original.has(r) ? original.get(r) : r.media.mediaText;
+            if (REDUZ.test(txt) || SEM_PREF.test(txt)) {
+              original.set(r, txt);
+              const quer = CONFIG.menosAnimacoes ? (REDUZ.test(txt) ? 'all' : 'not all') : txt;
+              if (r.media.mediaText !== quer) r.media.mediaText = quer;
+            }
+          }
+          if (r.cssRules) reescrever(r.cssRules);
+        }
+      }
+      function aplicar() {
+        for (const f of document.styleSheets) {
+          let regras;
+          try {
+            regras = f.cssRules;
+          } catch {
+            continue;
+          }
+          reescrever(regras);
+        }
+      }
+      document.addEventListener('load', (e) => {
+        if (e.target instanceof HTMLLinkElement || e.target instanceof HTMLStyleElement) aplicar();
+      }, true);
+      document.addEventListener('DOMContentLoaded', aplicar);
+      addEventListener('load', aplicar);
+      aplicar();
+      return {
+        definir(on) {
+          CONFIG.menosAnimacoes = !!on;
+          salvarPref('menosAnimacoes', CONFIG.menosAnimacoes);
+          aplicar();
+        },
+      };
+    })();
 
     // ───────────────────────── utilitários ─────────────────────────
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2248,7 +2315,7 @@
           if (ganho < CONFIG.ganhoMinimoPct) return;
         }
         log(`trocando para ${melhor.nome}…`);
-        const ok = await clicarNaArea({ slug: melhor.slug, nome: melhor.nome, regiao: melhor.area });
+        const ok = await comUltraFora(() => clicarNaArea({ slug: melhor.slug, nome: melhor.nome, regiao: melhor.area }));
         log(ok ? `✓ agora caçando ${melhor.nome}` : '✗ não consegui trocar — tento de novo em 1 min');
         if (!ok) {
           fecharMapa();
@@ -2285,6 +2352,53 @@
     }
     const estoque = (c) => Number(c.kind === 'ball' ? D.estado?.balls?.[c.id] : D.estado?.items?.[c.id]) || 0;
 
+    // Poções por custo-benefício (ideia do PokeIdle Deck): ouro por HP que a poção cura DE VERDADE no ativo.
+    // O jogo usa a poção quando a vida cai abaixo do limiar (30% de fábrica), então falta no máximo
+    // (100% − limiar) do HP; o que curar além disso se perde. A Golden Potion (cura por %, cara) fica de fora.
+    const GOLDEN_POTION = 70070;
+    function avaliarPocoes() {
+      const E = D.estado;
+      const mapa = ITENS_NPC;
+      if (!E || !mapa) return null;
+      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const hp = Number(pk?.maxHp) || 0;
+      if (!(hp > 0)) return null;
+      const limiar = Math.min(1, Math.max(0.1, Number(E.automation?.hpLimiar) || 0.3));
+      const falta = Math.max(0.1, 1 - limiar) * hp;
+      const lista = [];
+      for (const it of mapa.values()) {
+        if (it?.category !== 'heal' || !(it.npcPrice > 0) || it.id === GOLDEN_POTION) continue;
+        const pct = Number(it.healPct) || 0;
+        const cura = pct > 0 ? pct * hp : Number(it.healAmount) || 0;
+        const util = Math.min(cura, falta);
+        lista.push({ id: it.id, nome: it.name, preco: it.npcPrice, cura, util, custo: util > 0 ? it.npcPrice / util : Infinity, tem: Number(E.items?.[it.id]) || 0 });
+      }
+      lista.sort((a, b) => a.custo - b.custo || b.util - a.util);
+      const melhor = lista.find((p) => Number.isFinite(p.custo)) || null;
+      return { hp, limiar, falta, lista, melhor, total: lista.reduce((t, p) => t + p.tem, 0) };
+    }
+    // A melhor poção em 1º na fila do "Usar Poções" (a ordem da fila é a ordem de gasto). Muda as Automações do jogo.
+    let filaPocaoEm = 0;
+    function ajustarFilaPocao(av) {
+      if (!CONFIG.pocaoCB || !CONFIG.pocaoPrimeira || !av?.melhor) return;
+      const auto = D.estado?.automation;
+      const ws = D.ws;
+      if (!auto || typeof auto !== 'object' || !ws || ws.readyState !== 1 || Date.now() < filaPocaoEm) return;
+      const fila = Array.isArray(auto.potionIds) ? auto.potionIds : [];
+      if (fila[0] === av.melhor.id) return;
+      filaPocaoEm = Date.now() + 30_000;
+      // Fila vazia = "qualquer uma, da mais cara para a mais barata": as outras seguem valendo, nessa ordem.
+      const resto = fila.length
+        ? fila.filter((id) => id !== av.melhor.id)
+        : av.lista.filter((p) => p.id !== av.melhor.id).sort((a, b) => b.preco - a.preco).map((p) => p.id);
+      try {
+        ws.send(JSON.stringify({ t: 'auto.set', ...auto, potionIds: [av.melhor.id, ...resto] }));
+        log(`${av.melhor.nome} em 1º na fila do "Usar Poções"`);
+      } catch (e) {
+        log('não consegui mudar a fila de poções', e);
+      }
+    }
+
     // Itens que o jogo usa sozinho (chips ligados em Automações) + os que você já configurou.
     function candidatosCompra() {
       const E = D.estado;
@@ -2313,8 +2427,18 @@
           lista.push({ chave: 'i' + id, kind: 'item', id, nome: it.name, cat: catMk, preco: it.npcPrice, usado: (ids ?? []).includes(id), padrao: PADRAO_REGRA[categoria] });
         }
       }
+      if (CONFIG.pocaoCB) {
+        const av = avaliarPocoes();
+        const fora = lista.filter((c) => c.cat === 'potions' && c.id !== GOLDEN_POTION);
+        for (const c of fora) lista.splice(lista.indexOf(c), 1);
+        if (av?.melhor) {
+          const m = av.melhor;
+          lista.push({ chave: 'i' + m.id, regra: 'pcb', kind: 'item', id: m.id, nome: m.nome, cat: 'potions', preco: m.preco, usado: true, cb: av, padrao: PADRAO_REGRA.heal });
+        }
+      }
       for (const c of lista) {
-        c.tem = estoque(c);
+        c.tem = c.regra === 'pcb' ? c.cb.total : estoque(c);
+        if (c.regra) continue;
         // Primeira vez que o item aparece: vem marcado só se você já tem estoque dele
         // (evita, por exemplo, encher 1.000 Golden Potions só porque o chip está ligado).
         // O valor fica gravado — não muda sozinho quando o estoque zerar.
@@ -2322,7 +2446,7 @@
       }
       return lista;
     }
-    const regraDe = (c) => ({ ativo: false, min: c.padrao.min, alvo: c.padrao.alvo, ...(CONFIG.regrasCompra[c.chave] || {}) });
+    const regraDe = (c) => ({ ativo: c.regra === 'pcb', min: c.padrao.min, alvo: c.padrao.alvo, ...(CONFIG.regrasCompra[c.regra || c.chave] || {}) });
     function salvarRegra(chave, parcial) {
       CONFIG.regrasCompra = { ...CONFIG.regrasCompra, [chave]: { ...(CONFIG.regrasCompra[chave] || {}), ...parcial } };
       salvarPref('regrasCompra', CONFIG.regrasCompra);
@@ -2379,14 +2503,19 @@
       if (!forcar && !podeAgir()) return;
       if (!D.welcome || !D.estado) return;
       await itensNpc();
+      if (CONFIG.pocaoCB) ajustarFilaPocao(avaliarPocoes());
       let disponivel = (Number(D.estado.gold) || 0) - (Number(CONFIG.reservaOuro) || 0);
+      // Primeiro o que mantém o pokémon de pé, se o ouro não der para tudo.
+      const ordem = { potions: 0, revives: 1, bolas: 2 };
       const faltas = candidatosCompra()
         .map((c) => ({ c, r: regraDe(c) }))
-        .filter(({ c, r }) => r.ativo && c.tem < r.min && r.alvo > c.tem);
+        .filter(({ c, r }) => r.ativo && c.tem < r.min && r.alvo > c.tem)
+        .sort((a, b) => ordem[a.c.cat] - ordem[b.c.cat]);
       if (!faltas.length) return;
       comprando = true;
       rodando = true;
       try {
+        await comUltraFora(async () => {
         for (const { c, r } of faltas) {
           const qtd = r.alvo - c.tem;
           if (disponivel < c.preco) {
@@ -2395,12 +2524,14 @@
           }
           log(`auto compra: ${c.nome} ${c.tem} < ${r.min} → comprando até ${r.alvo}`);
           const res = await comprarNaLoja(c, qtd, disponivel);
+          if (res && c.cb) c.cb.total += res.q;
           if (res) {
             disponivel -= res.q * res.preco;
             log(`✓ comprei ${res.q}× ${c.nome} por ${fmt(res.q * res.preco)} de ouro`);
           } else log(`✗ a compra de ${c.nome} não se confirmou`);
           await sleep(800);
         }
+        });
       } finally {
         comprando = false;
         rodando = false;
@@ -2424,8 +2555,57 @@
       pausa.textContent = CONFIG.pausado ? '▶' : '⏸';
       pausa.title = CONFIG.pausado ? 'Retomar o AutoHunt' : 'Pausar o AutoHunt';
       p.style.opacity = CONFIG.pausado ? '0.6' : '1';
+      const liga = (b, on, dica) => {
+        if (!b) return;
+        b.style.background = on ? COR.on : COR.off;
+        b.style.color = on ? '#fff' : COR.txt;
+        b.title = dica + (on ? ' — ligado' : ' — desligado');
+      };
+      liga(p.querySelector('[data-ultra]'), ultraLigado(), 'Modo ULTRA Economia do jogo');
+      liga(p.querySelector('[data-motion]'), CONFIG.menosAnimacoes, 'Menos animações');
       if (status !== undefined) statusEl.textContent = status;
       else if (CONFIG.pausado) statusEl.textContent = 'pausado';
+    }
+
+    // Modo ULTRA Economia do próprio jogo: a escolha fica em localStorage "cfg-ultra" e o jogo põe a
+    // classe "modo-ultra" no <html>. Liga pelo mesmo caminho do jogador (Configurações → ULTRA) e
+    // desliga pelo "Voltar ao jogo" da caixa do ULTRA (ideia do PokeIdle Deck).
+    const ultraLigado = () => document.documentElement.classList.contains('modo-ultra');
+    async function sairUltra() {
+      $('#ultra-sair')?.click();
+      try { localStorage.setItem('cfg-ultra', '0'); } catch {}
+      await esperar(() => !ultraLigado(), 3000);
+    }
+    async function entrarUltra() {
+      const sw = $('#cfg-ultra');
+      if (!sw || !visivel(sw)) {
+        $('#btn-config')?.click();
+        await esperar(() => visivel($('#cfg-ultra')), 3000);
+      }
+      $('#cfg-ultra')?.click();
+      await esperar(ultraLigado, 2000);
+      if (!ultraLigado()) log('ULTRA: não achei o interruptor do jogo (Configurações → Desempenho → Modo ULTRA Economia)');
+    }
+    // No ULTRA o jogo esconde o Mapa e o Market: sai, faz o que precisa e volta.
+    async function comUltraFora(fn) {
+      if (!ultraLigado()) return fn();
+      log('saindo do ULTRA por um instante…');
+      await sairUltra();
+      await sleep(500);
+      try {
+        return await fn();
+      } finally {
+        await sleep(500);
+        await entrarUltra();
+        atualizarBarra();
+      }
+    }
+    async function alternarUltra() {
+      if (ultraLigado()) await sairUltra();
+      else await entrarUltra();
+      await sleep(300);
+      log(`ULTRA ${ultraLigado() ? 'ligado' : 'desligado'}`);
+      atualizarBarra();
     }
 
     function mudarFoco(f) {
@@ -2463,6 +2643,15 @@
         `display:none;flex-direction:column;overflow:hidden;max-width:100%;background:${COR.fundo};border:1px solid ${COR.borda};` +
         `border-radius:10px;box-shadow:0 8px 28px #000a;font:12px system-ui,sans-serif;color:${COR.txt}`;
       raiz.append(p, drop);
+      // o ULTRA do jogo esconde tudo no <body> que não é dele; a barra continua à vista
+      if (!document.getElementById('autohunt-ultra-css')) {
+        const st = document.createElement('style');
+        st.id = 'autohunt-ultra-css';
+        st.textContent = 'html.modo-ultra body > div#autohunt-painel{display:flex !important}';
+        const n = $$('script').map((x) => x.nonce || x.getAttribute('nonce')).find(Boolean);
+        if (n) st.nonce = n;
+        document.head.appendChild(st);
+      }
       const bt = 'border:0;border-radius:5px;padding:4px 8px;cursor:pointer;font:inherit';
       p.innerHTML =
         '<span title="AutoHunt — arraste para mover">🎯</span>' +
@@ -2471,6 +2660,8 @@
         `<button data-stats style="${bt};background:${COR.off};color:${COR.txt}" title="Onde caçar? — estatísticas de todas as hunts">📊</button>` +
         `<button data-compras style="${bt};background:${COR.off};color:${COR.txt}" title="Auto compra de bolas, poções e revives">🛒</button>` +
         `<button data-mercado style="${bt};background:${COR.off};color:${COR.txt}" title="Vale comprar? — pokémon do Mercado melhores que o seu e em quanto tempo se pagam">💰</button>` +
+        `<button data-ultra style="${bt};background:${COR.off};color:${COR.txt}" title="Modo ULTRA Economia do jogo (o mesmo interruptor das Configurações)">🔋</button>` +
+        `<button data-motion style="${bt};background:${COR.off};color:${COR.txt}" title="Menos animações: deixa o jogo mais leve">🐢</button>` +
         `<button data-pausa style="${bt};background:${COR.off};color:${COR.txt}"></button>` +
         '<span data-status style="font-weight:400;opacity:.8;max-width:170px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></span>';
       statusEl = p.querySelector('[data-status]');
@@ -2478,6 +2669,12 @@
       p.querySelector('[data-stats]').addEventListener('click', () => alternarStats());
       p.querySelector('[data-compras]').addEventListener('click', () => alternarCompras());
       p.querySelector('[data-mercado]').addEventListener('click', () => alternarMercado());
+      p.querySelector('[data-ultra]').addEventListener('click', () => alternarUltra());
+      p.querySelector('[data-motion]').addEventListener('click', () => {
+        MOVIMENTO.definir(!CONFIG.menosAnimacoes);
+        log(`menos animações ${CONFIG.menosAnimacoes ? 'ligado' : 'desligado'}`);
+        atualizarBarra();
+      });
       p.querySelector('[data-pausa]').addEventListener('click', () => {
         CONFIG.pausado = !CONFIG.pausado;
         salvarPref('pausado', CONFIG.pausado);
@@ -2670,6 +2867,7 @@
           ${ab('refino', '💠 Plano de refino', 'Em qual status colocar as pedras de refino, para qualquer pokémon seu')}
           ${ab('investir', '💸 Onde investir?', 'O que mais rende por ouro gasto: trocas grátis, compras no Mercado e roletadas do Prey')}
           ${ab('hist', '📈 Histórico', 'XP, ouro e abates por dia e por hunt')}
+          ${ab('lives', '📺 Lives', 'Quais streamers oficiais do jogo (Twitch e Kick) estão ao vivo agora')}
         </div>`;
     }
     function htmlTime() {
@@ -4504,6 +4702,81 @@
         </div>`;
     }
 
+    // 📺 Lives: os streamers oficiais do painel de bônus do jogo (estado.twitch.oficiais / estado.kick.oficiais).
+    // Só mostra; quem assiste e resgata é você.
+    function oficiaisLives() {
+      const E = D.estado || {};
+      const lista = (site, chave, url) => {
+        const todos = E[site]?.oficiais;
+        if (!Array.isArray(todos)) return null;
+        return todos
+          .map((o) => {
+            const canal = String(o?.[chave] ?? '').trim();
+            return {
+              site, canal, nome: o?.nome || canal, aoVivo: !!o?.aoVivo, ativo: !!o?.ativo,
+              espectadores: Number(o?.espectadores) || 0,
+              url: canal ? url + encodeURIComponent(canal) : null,
+            };
+          })
+          .filter((o) => o.canal);
+      };
+      return {
+        twitch: lista('twitch', 'login', 'https://www.twitch.tv/'),
+        kick: lista('kick', 'slug', 'https://kick.com/'),
+      };
+    }
+    function htmlLives() {
+      if (!D.estado) return `<div style="padding:16px">esperando os dados do jogo…</div>`;
+      const o = oficiaisLives();
+      const td = 'padding:4px 8px;white-space:nowrap';
+      const th = `padding:4px 8px;font-weight:600;color:${COR.dim};text-align:left`;
+      // bônus ativos: estado.<site>.bonus = { xp, captura, shiny } com o instante (ms) em que acabam
+      const quando = (ms) => {
+        const d = new Date(ms);
+        const h = (ms - Date.now()) / 3_600_000;
+        const falta = h >= 1 ? `${Math.floor(h)}h${String(Math.round((h % 1) * 60)).padStart(2, '0')}` : `${Math.max(1, Math.round(h * 60))} min`;
+        return `até ${d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} (falta ${falta})`;
+      };
+      const ROT_BONUS = { xp: 'XP', captura: 'Capture Boost', shiny: 'Shiny Boost' };
+      const conta = (site) => {
+        const t = D.estado[site];
+        if (!t || typeof t !== 'object') return '';
+        if (!t.vinculado) return `<div style="padding:2px 10px;color:#ffb74d">conta não vinculada no jogo — os pontos não viram bônus</div>`;
+        const ativos = Object.entries(t.bonus || {})
+          .filter(([, ms]) => Number(ms) > Date.now())
+          .map(([k, ms]) => `<span style="color:#86efac">+${Number(t.pct) || 15}% ${ROT_BONUS[k] || esc(k)} ${quando(Number(ms))}</span>`);
+        const custos = (t.recompensas || []).map((r) => `${ROT_BONUS[r.tipo] || esc(r.tipo)} ${fmt(Number(r.custo) || 0)} pts`).join(' · ');
+        return `<div style="padding:2px 10px;color:${COR.dim}">vinculada como <b style="color:${COR.txt}">${esc(t.login || '?')}</b> ·
+          ${ativos.length ? ativos.join(' · ') : 'nenhum bônus ativo agora'}</div>
+          ${custos ? `<div style="padding:0 10px 4px;color:${COR.dim};font-size:11px">resgate (${Number(t.minutos) || 60} min, pacotes ${esc((t.pacotes || []).join('/'))}): ${custos}</div>` : ''}`;
+      };
+      const bloco = (rot, l, site) => {
+        if (!l) return `<div style="padding:8px 10px;color:${COR.dim}"><b>${rot}</b>: o jogo não mandou a lista (abra o painel de bônus da ${rot} no jogo).</div>`;
+        const ord = [...l].sort((a, b) => b.aoVivo - a.aoVivo || b.ativo - a.ativo || b.espectadores - a.espectadores);
+        const no = ord.filter((x) => x.aoVivo).length;
+        const linhas = ord
+          .map((x) => `<tr style="border-top:1px solid #ffffff14;${x.aoVivo ? '' : 'opacity:.55'}">
+            <td style="${td}">${x.aoVivo ? '<span style="color:#f87171">● ao vivo</span>' : 'offline'}</td>
+            <td style="${td}"><b>${esc(x.nome)}</b>${x.nome.toLowerCase() !== x.canal.toLowerCase() ? ` <small style="color:${COR.dim}">${esc(x.canal)}</small>` : ''}</td>
+            <td style="${td};text-align:right">${x.aoVivo ? x.espectadores.toLocaleString('pt-BR') : ''}</td>
+            <td style="${td}">${x.ativo ? '<span style="color:#86efac">bônus ligado</span>' : `<span style="color:${COR.dim}">sem bônus</span>`}</td>
+            <td style="${td}">${x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" style="color:#d8b4fe">abrir ↗</a>` : ''}</td>
+          </tr>`)
+          .join('');
+        return `<div style="padding:8px 10px 2px"><b>${rot}</b> <span style="color:${COR.dim}">· ${no} de ${l.length} no ar</span></div>
+          ${conta(site)}
+          <table style="width:100%;border-collapse:collapse">
+            <thead><tr><th style="${th}"></th><th style="${th}">Canal</th><th style="${th};text-align:right">Assistindo</th><th style="${th}">Bônus</th><th style="${th}"></th></tr></thead>
+            <tbody>${linhas || `<tr><td colspan="5" style="padding:8px;color:${COR.dim}">nenhum canal</td></tr>`}</tbody>
+          </table>`;
+      };
+      return `${bloco('Twitch', o.twitch, 'twitch')}${bloco('Kick', o.kick, 'kick')}
+        <div style="padding:8px 10px;color:${COR.dim};font-size:11px">
+          A lista vem do próprio jogo (painel de bônus da Twitch e da Kick). Os pontos só viram bônus com a Twitch/Kick vinculadas no jogo,
+          assistindo aos canais com "bônus ligado".
+        </div>`;
+    }
+
     // 🔧 Upgrades
     // preços dos itens no Mercado (resumo de itens, só leitura): no máximo a cada 6 h
     let pedidoItensEm = 0;
@@ -4659,7 +4932,7 @@
         </div>
         ${abasStatsHtml()}
         ${statsVista !== 'hunts'
-          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShiny() : statsVista === 'upg' ? htmlUpgrades() : statsVista === 'shinyfrag' ? htmlShinyFrag(lista, ctx) : statsVista === 'medido' ? htmlMedido(lista, ctx) : statsVista === 'triagem' ? htmlTriagem() : statsVista === 'investir' ? htmlInvestir() : statsVista === 'refino' ? htmlRefino() : htmlHistorico()}</div>`
+          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShiny() : statsVista === 'upg' ? htmlUpgrades() : statsVista === 'shinyfrag' ? htmlShinyFrag(lista, ctx) : statsVista === 'medido' ? htmlMedido(lista, ctx) : statsVista === 'triagem' ? htmlTriagem() : statsVista === 'investir' ? htmlInvestir() : statsVista === 'refino' ? htmlRefino() : statsVista === 'lives' ? htmlLives() : htmlHistorico()}</div>`
           : `${metasHtml(lista)}
         <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14">
           <label title="Quantas vezes tentar trocar de hunt esperando uma brecha sem combate (~3 s cada) antes de pausar o combate / desistir">
@@ -5294,6 +5567,27 @@
       }, 10_000);
     }
 
+    function tabelaPocoesHtml() {
+      const av = avaliarPocoes();
+      if (!av?.lista.length) return '';
+      const td = 'padding:3px 6px;white-space:nowrap;text-align:right';
+      const fila = D.estado?.automation?.potionIds?.[0];
+      const linhas = av.lista
+        .map((p) => `<tr style="border-top:1px solid #ffffff0f;${p === av.melhor ? 'color:#86efac' : ''}">
+          <td style="${td};text-align:left">${p === av.melhor ? '★ ' : ''}${esc(p.nome)}${p.id === fila ? ` <small style="color:${COR.dim}">(1º na fila)</small>` : ''}</td>
+          <td style="${td}">${fmt(p.preco)}</td><td style="${td}">${fmt(p.cura)}</td><td style="${td}">${fmt(p.util)}</td>
+          <td style="${td}">${Number.isFinite(p.custo) ? p.custo.toLocaleString('pt-BR', { maximumFractionDigits: 3 }) : '—'}</td>
+          <td style="${td}">${p.tem.toLocaleString('pt-BR')}</td></tr>`)
+        .join('');
+      const th = `padding:3px 6px;font-weight:600;color:${COR.dim};text-align:right`;
+      return `<div style="padding:8px 10px 2px;border-top:1px solid #ffffff14"><b>Custo-benefício das poções</b>
+          <small style="color:${COR.dim}">· HP do ativo ${fmt(av.hp)} · usa poção abaixo de ${Math.round(av.limiar * 100)}% do HP, então faltam pelo menos ${fmt(av.falta)} (cura além disso pode se perder)</small></div>
+        <table style="width:100%;border-collapse:collapse;font-size:11px">
+          <thead><tr><th style="${th};text-align:left">Poção</th><th style="${th}">Preço</th><th style="${th}">Cura</th><th style="${th}" title="O que a poção cura sem passar do HP máximo">Cura útil</th><th style="${th}">Ouro por HP</th><th style="${th}">Tem</th></tr></thead>
+          <tbody>${linhas}</tbody>
+        </table>`;
+    }
+
     function desenharCompras() {
       const el = document.getElementById('autohunt-compras');
       if (!el || !comprasAberto) return;
@@ -5303,13 +5597,17 @@
       const linhas = lista
         .map((c) => {
           const r = regraDe(c);
+          const k = c.regra || c.chave;
           const baixo = c.tem < r.min;
+          const nota = c.regra === 'pcb'
+            ? ` <small style="color:#86efac">(melhor custo-benefício)</small><br><small style="color:${COR.dim}">${fmt(c.preco)} de ouro cada · "Tem" = todas as poções</small>`
+            : `${c.usado ? '' : ` <small style="color:${COR.dim}">(não está nas Automações)</small>`}<br><small style="color:${COR.dim}">${fmt(c.preco)} de ouro cada</small>`;
           return `<tr style="border-top:1px solid #ffffff14">
-            <td style="${td}"><input type="checkbox" data-ativo="${c.chave}" ${r.ativo ? 'checked' : ''}></td>
-            <td style="${td}"><b>${esc(c.nome)}</b>${c.usado ? '' : ` <small style="color:${COR.dim}">(não está nas Automações)</small>`}<br><small style="color:${COR.dim}">${fmt(c.preco)} de ouro cada</small></td>
+            <td style="${td}"><input type="checkbox" data-ativo="${k}" ${r.ativo ? 'checked' : ''}></td>
+            <td style="${td}"><b>${esc(c.nome)}</b>${nota}</td>
             <td style="${td};text-align:right;color:${baixo ? '#ffb74d' : COR.txt}">${c.tem.toLocaleString('pt-BR')}</td>
-            <td style="${td};text-align:right"><input type="number" min="0" step="1" data-min="${c.chave}" value="${r.min}" style="${inp}"></td>
-            <td style="${td};text-align:right"><input type="number" min="1" step="1" data-alvo="${c.chave}" value="${r.alvo}" style="${inp}"></td>
+            <td style="${td};text-align:right"><input type="number" min="0" step="1" data-min="${k}" value="${r.min}" style="${inp}"></td>
+            <td style="${td};text-align:right"><input type="number" min="1" step="1" data-alvo="${k}" value="${r.alvo}" style="${inp}"></td>
           </tr>`;
         })
         .join('');
@@ -5326,6 +5624,10 @@
           <label title="Ouro que a auto compra nunca gasta">Reserva de ouro
             <input type="number" min="0" step="1000" data-cfg-reserva value="${Number(CONFIG.reservaOuro) || 0}" style="${inp};width:110px;margin-left:4px">
           </label>
+          <label title="Compra só a poção que custa menos ouro por HP curado de verdade no seu pokémon ativo (a Golden Potion fica de fora). Conta o estoque de todas as poções juntas.">
+            <input type="checkbox" data-cfg-pcb ${CONFIG.pocaoCB ? 'checked' : ''}> Poções por custo-benefício</label>
+          <label title="Põe essa poção em 1º na fila do 'Usar Poções' das Automações do jogo (muda a sua configuração lá)" style="${CONFIG.pocaoCB ? '' : 'opacity:.5'}">
+            <input type="checkbox" data-cfg-pfila ${CONFIG.pocaoPrimeira ? 'checked' : ''} ${CONFIG.pocaoCB ? '' : 'disabled'}> e pôr em 1º na fila do jogo</label>
           <button data-agora style="border:0;border-radius:5px;padding:4px 10px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Confere o estoque e compra o que faltar agora">comprar agora</button>
         </div>
         <div style="overflow:auto;flex:1;min-height:0">
@@ -5333,9 +5635,10 @@
             <thead><tr><th style="${th}"></th><th style="${th};text-align:left">Item</th><th style="${th}">Tem</th><th style="${th}" title="Compra quando o estoque fica abaixo disto">Mínimo</th><th style="${th}" title="Compra até ficar com isto">Comprar até</th></tr></thead>
             <tbody>${linhas || `<tr><td colspan="5" style="padding:12px;color:${COR.dim}">Ligue bolas, poções ou revives no painel Automações do jogo para eles aparecerem aqui.</td></tr>`}</tbody>
           </table>
+          ${tabelaPocoesHtml()}
         </div>
         <div style="padding:6px 10px;color:${COR.dim};font-size:11px;border-top:1px solid #ffffff14">
-          Confere a cada ${CONFIG.checarCompraSeg} s. Quando um item fica abaixo do mínimo, compra no Market até o alvo, sem gastar a reserva.
+          Compra primeiro poções, depois revives e por último bolas. Confere a cada ${CONFIG.checarCompraSeg} s. Quando um item fica abaixo do mínimo, compra no Market até o alvo, sem gastar a reserva.
           A lista segue os itens ligados nas Automações do jogo. Não compra se você estiver com algum painel do jogo aberto.${apoioHtml()}
         </div>`;
       el.querySelector('[data-fechar]').onclick = () => alternarCompras(false);
@@ -5351,6 +5654,17 @@
         salvarPref('reservaOuro', CONFIG.reservaOuro);
       };
       el.querySelector('[data-agora]').onclick = () => verificarCompras(true);
+      el.querySelector('[data-cfg-pcb]').onchange = (e) => {
+        CONFIG.pocaoCB = e.target.checked;
+        salvarPref('pocaoCB', CONFIG.pocaoCB);
+        log(`poções por custo-benefício: ${CONFIG.pocaoCB ? 'sim' : 'não'}`);
+        desenharCompras();
+      };
+      el.querySelector('[data-cfg-pfila]').onchange = (e) => {
+        CONFIG.pocaoPrimeira = e.target.checked;
+        salvarPref('pocaoPrimeira', CONFIG.pocaoPrimeira);
+        if (CONFIG.pocaoPrimeira) ajustarFilaPocao(avaliarPocoes());
+      };
       el.querySelectorAll('[data-ativo]').forEach((x) => (x.onchange = () => salvarRegra(x.dataset.ativo, { ativo: x.checked })));
       el.querySelectorAll('[data-min]').forEach(
         (x) => (x.onchange = () => salvarRegra(x.dataset.min, { min: Math.max(0, Math.round(Number(x.value) || 0)) }))
