@@ -14,3 +14,23 @@ button.on { background: #a855f7; color: #fff; }
 .esp { flex: 1; }
 .grupo { display: flex; gap: 2px; }
 .perigo { color: #fca5a5; }
+/* 📋 Painel */
+.painel { position: absolute; top: 42px; left: 0; right: 0; bottom: 0; overflow: auto; padding: 12px; font-weight: 400; user-select: text; }
+.painel[hidden] { display: none; }
+.topo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 12px; }
+.topo b { font-size: 15px; }
+.dim { color: #b9a5cc; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
+.card { background: #2a1d38; border: 1px solid #4c3760; border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.card.alerta { border-color: #f87171; }
+.card .cab { display: flex; align-items: baseline; gap: 8px; }
+.card .cab b { font-size: 15px; }
+.card .alerta-txt { background: #7f1d1d66; color: #fecaca; border-radius: 6px; padding: 4px 8px; }
+.card .linha { display: flex; justify-content: space-between; gap: 8px; }
+.card .num { font-weight: 700; font-variant-numeric: tabular-nums; }
+.hp { height: 6px; border-radius: 3px; background: #3b2a4a; overflow: hidden; }
+.hp > i { display: block; height: 100%; background: #86efac; }
+.acoes { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.acoes button { padding: 3px 8px; font-size: 12px; }
+.log { font: 11px ui-monospace, Consolas, monospace; background: #120c18; border-radius: 6px; padding: 6px; max-height: 160px; overflow: auto; white-space: pre-wrap; }
+.velho { opacity: .55; }

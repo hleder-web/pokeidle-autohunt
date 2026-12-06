@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-janela-live"
+description = "Enables the janela_live command without any pre-configured scope."
+commands.allow = ["janela_live"]
+
+[[permission]]
+identifier = "deny-janela-live"
+description = "Denies the janela_live command without any pre-configured scope."
+commands.deny = ["janela_live"]

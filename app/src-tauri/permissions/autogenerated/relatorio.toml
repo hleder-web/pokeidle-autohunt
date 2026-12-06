@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-relatorio"
+description = "Enables the relatorio command without any pre-configured scope."
+commands.allow = ["relatorio"]
+
+[[permission]]
+identifier = "deny-relatorio"
+description = "Denies the relatorio command without any pre-configured scope."
+commands.deny = ["relatorio"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-acao-conta"
+description = "Enables the acao_conta command without any pre-configured scope."
+commands.allow = ["acao_conta"]
+
+[[permission]]
+identifier = "deny-acao-conta"
+description = "Denies the acao_conta command without any pre-configured scope."
+commands.deny = ["acao_conta"]

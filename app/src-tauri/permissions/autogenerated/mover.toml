@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mover"
+description = "Enables the mover command without any pre-configured scope."
+commands.allow = ["mover"]
+
+[[permission]]
+identifier = "deny-mover"
+description = "Denies the mover command without any pre-configured scope."
+commands.deny = ["mover"]

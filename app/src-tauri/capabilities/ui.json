@@ -1,7 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "barra",
-  "description": "Só a barra do deck (páginas locais) fala com o app; as páginas do jogo não têm acesso.",
+  "description": "A barra e o 📋 Painel do deck (páginas locais): todos os comandos do app.",
   "webviews": ["ui"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "allow-estado", "allow-adicionar", "allow-renomear", "allow-remover", "allow-focar", "allow-mudar-layout",
+    "allow-mover", "allow-recarregar", "allow-relatorios", "allow-acao-conta", "allow-assistir", "allow-trocar-live", "allow-fechar-live"
+  ]
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fechar-live"
+description = "Enables the fechar_live command without any pre-configured scope."
+commands.allow = ["fechar_live"]
+
+[[permission]]
+identifier = "deny-fechar-live"
+description = "Denies the fechar_live command without any pre-configured scope."
+commands.deny = ["fechar_live"]

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.18.0
+// @version      2.19.1
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.18.0';
+    const VERSAO = '2.19.1';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -97,9 +97,11 @@
       fonte: lerPref('fonte', 'proprio'),
       // Trocar de hunt: tentativas esperando uma brecha sem combate (~3s cada) antes de
       // partir para "desistir do combate". Ajustável no painel 📊 (fica salvo).
-      tentativasTroca: lerPref('tentativasTroca', 10),
+      tentativasTroca: lerPref('tentativasTroca', 5),
       // Se nada der certo: desistir do combate (−10% do XP do nível), curar e entrar.
       desistirSeTravar: lerPref('desistirSeTravar', true),
+      // Pokémon principal (id): o AutoHunt só troca de hunt com ele ativo. null = o de maior nível da equipe.
+      principal: lerPref('principal', null),
       // Não recomendar hunt cujo golpe mais forte do selvagem tire mais que X% do seu HP.
       riscoMaxPct: 100,
       pausado: lerPref('pausado', false),
@@ -188,7 +190,30 @@
       !!(el && el.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
     const num = (s) => Number(String(s || '0').replace(/\./g, '').replace(',', '.')) || 0;
     const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    const log = (...a) => console.log('%c[AutoHunt]', 'color:#c06bff;font-weight:bold', ...a);
+    // Log: vai para o console e fica guardado (as últimas 500 linhas) para a aba 🧾 Log do 📊.
+    const LOG = (() => {
+      try {
+        const v = JSON.parse(localStorage.getItem('autohunt.log') || '[]');
+        return Array.isArray(v) ? v : [];
+      } catch {
+        return [];
+      }
+    })();
+    let logSalvarTimer = null;
+    const log = (...a) => {
+      console.log('%c[AutoHunt]', 'color:#c06bff;font-weight:bold', ...a);
+      const txt = a
+        .map((x) => (x instanceof Error ? x.message : typeof x === 'object' && x !== null ? (() => { try { return JSON.stringify(x).slice(0, 200); } catch { return String(x); } })() : String(x)))
+        .join(' ');
+      LOG.push([Date.now(), txt.slice(0, 400)]);
+      if (LOG.length > 500) LOG.splice(0, LOG.length - 500);
+      clearTimeout(logSalvarTimer);
+      logSalvarTimer = setTimeout(() => {
+        try {
+          localStorage.setItem('autohunt.log', JSON.stringify(LOG));
+        } catch {}
+      }, 2000);
+    };
     const fmt = (n) => {
       if (!Number.isFinite(n)) return '—';
       if (n >= 1e9) return (n / 1e9).toLocaleString('pt-BR', { maximumFractionDigits: 2 }) + ' bi';
@@ -249,6 +274,74 @@
       }
       return { ...campos, pokemons: [...pokemons.values()] };
     }
+    // Vigia o que acontece no jogo e anota no log: troca do pokémon ativo, desmaio, ida ao Centro
+    // e volta, e quando as poções ou os revives acabam (o que faz o jogo parar de voltar à hunt).
+    const VIG = { ativo: undefined, centro: undefined, cura: undefined, revive: undefined, hp0: false };
+    function contarCura(E) {
+      const mapa = typeof ITENS_NPC !== 'undefined' && ITENS_NPC ? ITENS_NPC : null;
+      let cura = 0;
+      let revive = 0;
+      for (const [k, v] of Object.entries(E.items || {})) {
+        const id = Number(k);
+        const cat = mapa?.get(id)?.category || (id >= 200 && id <= 204 || id === 70070 ? 'heal' : id === 205 || id === 206 ? 'revive' : '');
+        if (cat === 'heal') cura += Number(v) || 0;
+        else if (cat === 'revive') revive += Number(v) || 0;
+      }
+      return { cura, revive };
+    }
+    function vigiarJogo(E) {
+      if (!E) return;
+      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const nome = (p) => (p ? `${p.especie || p.nome || '#' + p.id} Nv ${p.level}` : '—');
+      if (VIG.ativo !== undefined && E.activeId !== VIG.ativo) {
+        const antes = (E.pokemons || []).find((p) => p.id === VIG.ativo);
+        const pr = principalPk();
+        log(`🔄 pokémon ativo mudou: ${nome(antes)} → ${nome(pk)}${pr && pk && pr.id !== pk.id ? ` — não é o principal (${nome(pr)}): o AutoHunt para de trocar de hunt` : ''}`);
+      }
+      VIG.ativo = E.activeId;
+      const hp0 = !!pk && Number(pk.hp) <= 0;
+      if (hp0 && !VIG.hp0) log(`💀 ${nome(pk)} desmaiou${E.huntSlug ? ' em ' + E.huntSlug : ''}`);
+      VIG.hp0 = hp0;
+      const centro = !!E.noCentro;
+      if (VIG.centro !== undefined && centro !== VIG.centro) {
+        if (centro) log(`🏥 foi para o Centro Pokémon (motivo: ${E.centroMotivo || '?'})`);
+        else log(`▶ saiu do Centro, caçando ${E.huntSlug || '?'}`);
+      }
+      VIG.centro = centro;
+      const { cura, revive } = contarCura(E);
+      const auto = E.automation || {};
+      if (VIG.cura !== undefined && cura === 0 && VIG.cura > 0) log(`⚠ as poções acabaram${auto.autoPotion ? ' (o "Usar Poções" está ligado)' : ''}${CONFIG.autoCompra ? '' : ' — a 🛒 Auto compra está desligada'}`);
+      if (VIG.revive !== undefined && revive === 0 && VIG.revive > 0) log(`⚠ os revives acabaram${CONFIG.autoCompra ? '' : ' — a 🛒 Auto compra está desligada'}`);
+      VIG.cura = cura;
+      VIG.revive = revive;
+    }
+    // Pokémon principal: o escolhido no 📊 ou, sem escolha, o de maior nível da equipe.
+    function principalPk() {
+      const lista = D.estado?.pokemons || [];
+      const escolhido = CONFIG.principal != null && lista.find((p) => Number(p.id) === Number(CONFIG.principal));
+      if (escolhido) return escolhido;
+      return lista.filter((p) => p.slot != null).sort((a, b) => (Number(b.level) || 0) - (Number(a.level) || 0))[0] || null;
+    }
+    const nomeNv = (p) => (p ? `${p.especie || p.nome || '#' + p.id} Nv ${p.level}` : '—');
+    // O ativo não é o principal (o jogo troca sozinho pelo próximo da equipe quando o ativo desmaia).
+    function ativoNaoPrincipal() {
+      const E = D.estado;
+      const pr = principalPk();
+      if (!E || !pr || Number(E.activeId) === Number(pr.id)) return null;
+      const at = (E.pokemons || []).find((p) => p.id === E.activeId);
+      return { pr, at };
+    }
+    // Situação que deixa a conta parada e o AutoHunt não resolve sozinho (aparece na barra).
+    function alertaParado() {
+      const np = ativoNaoPrincipal();
+      if (np) return `⚠ o ativo é ${nomeNv(np.at)}, não o ${nomeNv(np.pr)}: ative o ${np.pr.especie || np.pr.nome} no jogo`;
+      const E = D.estado;
+      if (!E || !E.noCentro || E.centroMotivo !== 'morte') return null;
+      const { cura, revive } = contarCura(E);
+      if (cura > 0 || revive > 0) return null;
+      return CONFIG.autoCompra ? '⚠ no Centro sem poção nem revive (esperando a Auto compra)' : '⚠ parado no Centro: sem poção nem revive (ligue a 🛒 Auto compra)';
+    }
+
     function aoMsg(txt) {
       if (typeof txt !== 'string' || txt.length < 8) return;
       let m;
@@ -266,6 +359,11 @@
         log(`dados do jogo recebidos: ${m.hunts?.length ?? 0} hunts`);
       } else if (m.t === 'estado' && m.estado) {
         D.estado = mesclar(m.estado);
+        try {
+          vigiarJogo(D.estado);
+        } catch (e) {
+          console.warn('[AutoHunt] vigia', e);
+        }
         CACHE_RANK = null;
         registrarAmostra();
         try {
@@ -2070,6 +2168,11 @@
       if (bloqueios.length) return 'na arena/torre';
       if (visivel($('#modal-corpo'))) return 'feche a janela do jogo';
       if (visivel($('#confirmar'))) return 'feche a caixa de confirmação';
+      // o jogo trocou o ativo (ex.: o principal desmaiou): não leva outro pokémon para hunt nenhuma
+      const np = ativoNaoPrincipal();
+      if (np) return `o ativo não é o ${np.pr.especie || np.pr.nome}`;
+      // morreu e está no Centro sem poção nem revive: levar para uma hunt só mataria de novo
+      if (alertaParado()) return 'sem poção nem revive';
       return null;
     }
     const podeAgir = () => !motivoBloqueio();
@@ -2188,12 +2291,23 @@
           log(`não achei "${alvo.nome}" em nenhuma região do Mapa`);
           return 'sem-hunt';
         }
-        for (const t of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-          row.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0 }));
+        // Desde a v1.528 do jogo, só dá para trocar depois de uns segundos sem dar nem tomar dano
+        // ("em combate — espere 2.9s"): a brecha é o intervalo entre as levas de selvagens. Com o
+        // Mapa aberto, clica na hunt a cada ~0,7 s por até 9 s (o jogo recusa sem mandar nada ao
+        // servidor enquanto a trava está ligada). Em versões em que o clique só abre a ficha da
+        // hunt, quem leva até lá é o "Caçar aqui".
+        const fim = Date.now() + 9000;
+        while (Date.now() < fim && !chegou(alvo)) {
+          if (CONFIG.pausado || !row.isConnected) break;
+          for (const t of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+            row.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0 }));
+          }
+          row.click();
+          const cacar = $('.ha-cacar');
+          if (visivel(cacar)) cacar.click();
+          await esperar(() => chegou(alvo), 700);
         }
-        row.click();
-        await sleep(1200);
-        if (chegou(alvo)) return true;
+        if (await esperar(() => chegou(alvo), 1500)) return true;
         log(`em combate, tentando trocar de novo (${tentativa}/${maxTentativas})…`);
         fecharMapa();
         await sleep(1500);
@@ -2643,11 +2757,15 @@
         `display:none;flex-direction:column;overflow:hidden;max-width:100%;background:${COR.fundo};border:1px solid ${COR.borda};` +
         `border-radius:10px;box-shadow:0 8px 28px #000a;font:12px system-ui,sans-serif;color:${COR.txt}`;
       raiz.append(p, drop);
+      // No AutoHunt Deck a conta é gerenciada pelo 📋 Painel do app: a barra só aparece se pedirem.
+      if (window.__AUTOHUNT_DECK && !lerPref('barraDeck', false)) raiz.dataset.oculta = '1';
       // o ULTRA do jogo esconde tudo no <body> que não é dele; a barra continua à vista
       if (!document.getElementById('autohunt-ultra-css')) {
         const st = document.createElement('style');
         st.id = 'autohunt-ultra-css';
-        st.textContent = 'html.modo-ultra body > div#autohunt-painel{display:flex !important}';
+        st.textContent =
+          'html.modo-ultra body > div#autohunt-painel{display:flex !important}' +
+          'html body > div#autohunt-painel[data-oculta]{display:none !important}';
         const n = $$('script').map((x) => x.nonce || x.getAttribute('nonce')).find(Boolean);
         if (n) st.nonce = n;
         document.head.appendChild(st);
@@ -2868,6 +2986,7 @@
           ${ab('investir', '💸 Onde investir?', 'O que mais rende por ouro gasto: trocas grátis, compras no Mercado e roletadas do Prey')}
           ${ab('hist', '📈 Histórico', 'XP, ouro e abates por dia e por hunt')}
           ${ab('lives', '📺 Lives', 'Quais streamers oficiais do jogo (Twitch e Kick) estão ao vivo agora')}
+          ${ab('log', '🧾 Log', 'O que o AutoHunt fez e o que aconteceu no jogo (mortes, Centro, poções)')}
         </div>`;
     }
     function htmlTime() {
@@ -4702,6 +4821,41 @@
         </div>`;
     }
 
+    // 🧾 Log
+    const logTexto = () =>
+      LOG.map(([t, x]) => `${new Date(t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}  ${x}`).join('\n');
+    function htmlLog() {
+      const al = alertaParado();
+      const linhas = LOG.slice(-300)
+        .reverse()
+        .map(([t, x]) => {
+          const cor = /^(⚠|✗|💀)/.test(x) ? '#fca5a5' : /^(✓|▶)/.test(x) ? '#86efac' : /^(🏥|🔄)/.test(x) ? '#fcd34d' : COR.txt;
+          return `<div style="padding:2px 10px;white-space:pre-wrap;border-top:1px solid #ffffff0a"><span style="color:${COR.dim}">${new Date(t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span> <span style="color:${cor}">${esc(x)}</span></div>`;
+        })
+        .join('');
+      return `${al ? `<div style="padding:8px 10px;background:#7f1d1d55;color:#fecaca">${esc(al)}</div>` : ''}
+        <div style="padding:6px 10px;display:flex;gap:6px;align-items:center;border-bottom:1px solid #ffffff14">
+          <span style="color:${COR.dim}">${LOG.length} linhas (guarda as últimas 500), mais novas em cima</span><span style="flex:1"></span>
+          <button data-log-copiar style="border:0;border-radius:5px;padding:3px 10px;cursor:pointer;background:${COR.off};color:${COR.txt}" title="Copia o log inteiro para colar numa conversa">📋 copiar</button>
+          <button data-log-limpar style="border:0;border-radius:5px;padding:3px 10px;cursor:pointer;background:${COR.off};color:${COR.txt}">limpar</button>
+        </div>
+        <div style="font:11px ui-monospace,Consolas,monospace">${linhas || `<div style="padding:12px;color:${COR.dim}">nada ainda</div>`}</div>`;
+    }
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest?.('[data-log-copiar], [data-log-limpar]');
+      if (!b) return;
+      if (b.hasAttribute('data-log-copiar')) {
+        const txt = `AutoHunt v${VERSAO} · ${D.estado?.nick || '?'} · Nv ${D.estado?.level || '?'}
+` + logTexto();
+        navigator.clipboard?.writeText(txt).then(() => (b.textContent = 'copiado ✓'), () => prompt('Copie o log:', txt));
+      } else {
+        LOG.length = 0;
+        try { localStorage.removeItem('autohunt.log'); } catch {}
+        log('log limpo');
+        desenharStats();
+      }
+    });
+
     // 📺 Lives: os streamers oficiais do painel de bônus do jogo (estado.twitch.oficiais / estado.kick.oficiais).
     // Só mostra; quem assiste e resgata é você.
     function oficiaisLives() {
@@ -4932,7 +5086,7 @@
         </div>
         ${abasStatsHtml()}
         ${statsVista !== 'hunts'
-          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShiny() : statsVista === 'upg' ? htmlUpgrades() : statsVista === 'shinyfrag' ? htmlShinyFrag(lista, ctx) : statsVista === 'medido' ? htmlMedido(lista, ctx) : statsVista === 'triagem' ? htmlTriagem() : statsVista === 'investir' ? htmlInvestir() : statsVista === 'refino' ? htmlRefino() : statsVista === 'lives' ? htmlLives() : htmlHistorico()}</div>`
+          ? `<div style="overflow:auto;flex:1;min-height:0">${statsVista === 'time' ? htmlTime() : statsVista === 'prey' ? htmlPrey() : statsVista === 'shiny' ? htmlShiny() : statsVista === 'upg' ? htmlUpgrades() : statsVista === 'shinyfrag' ? htmlShinyFrag(lista, ctx) : statsVista === 'medido' ? htmlMedido(lista, ctx) : statsVista === 'triagem' ? htmlTriagem() : statsVista === 'investir' ? htmlInvestir() : statsVista === 'refino' ? htmlRefino() : statsVista === 'lives' ? htmlLives() : statsVista === 'log' ? htmlLog() : htmlHistorico()}</div>`
           : `${metasHtml(lista)}
         <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;border-bottom:1px solid #ffffff14">
           <label title="Quantas vezes tentar trocar de hunt esperando uma brecha sem combate (~3 s cada) antes de pausar o combate / desistir">
@@ -4942,6 +5096,13 @@
           </label>
           <label title="Se nem as tentativas nem o combate pausado funcionarem: desistir do combate (−10% do XP do nível), curar no Centro e entrar na hunt nova">
             <input data-cfg-desistir type="checkbox" ${CONFIG.desistirSeTravar ? 'checked' : ''}> desistir do combate se travar (−10% XP do nível)
+          </label>
+          <label title="O AutoHunt só troca de hunt com este pokémon ativo. Se o jogo puser outro no lugar (quando o principal desmaia), ele para e avisa.">
+            Pokémon principal
+            <select data-cfg-principal style="margin-left:4px;padding:2px 4px;border-radius:4px;border:1px solid ${COR.borda};background:#120c18;color:${COR.txt}">
+              <option value="">o de maior nível da equipe</option>
+              ${(D.estado?.pokemons || []).filter((p) => p.slot != null).sort((a, b) => b.level - a.level).map((p) => `<option value="${p.id}" ${Number(CONFIG.principal) === Number(p.id) ? 'selected' : ''}>${esc(nomeNv(p))}</option>`).join('')}
+            </select>
           </label>
         </div>
         <div style="overflow:auto;flex:1;min-height:0">
@@ -4966,6 +5127,11 @@
         CONFIG.tentativasTroca = v;
         salvarPref('tentativasTroca', v);
         log(`tentativas de troca: ${v}`);
+      };
+      (el.querySelector('[data-cfg-principal]') || {}).onchange = (e) => {
+        CONFIG.principal = e.target.value ? Number(e.target.value) : null;
+        salvarPref('principal', CONFIG.principal);
+        log(`pokémon principal: ${nomeNv(principalPk())}`);
       };
       (el.querySelector('[data-cfg-desistir]') || {}).onchange = (e) => {
         CONFIG.desistirSeTravar = e.target.checked;
@@ -5684,6 +5850,18 @@
       setInterval(() => {
         const nv = nivelTreinador();
         if (!nv || !D.welcome) return;
+        const alerta = alertaParado();
+        if (alerta) atualizarBarra(alerta);
+        // Morreu e foi para o Centro: o jogo só volta sozinho se ainda houver poção ou revive na hora da
+        // morte. Quando a cura volta (Auto compra ou compra na mão) e o Centro libera, o AutoHunt leva de volta.
+        const E = D.estado;
+        if (!alerta && E?.noCentro && E.centroMotivo === 'morte' && !rodando && Date.now() >= (Number(E.centroLivreEm) || 0)) {
+          const { cura, revive } = contarCura(E);
+          if ((cura > 0 || revive > 0) && Date.now() - ultimaChecagem > 60_000) {
+            checar('voltar à hunt depois de morrer');
+            return;
+          }
+        }
         if (ultimoNivel === null) {
           ultimoNivel = nv;
           checar('início');
@@ -5702,8 +5880,112 @@
     if (document.body) iniciar();
     else document.addEventListener('DOMContentLoaded', iniciar, { once: true });
 
+    // Resumo da conta para o 📋 Painel do AutoHunt Deck (e para quem quiser ler pelo console).
+    function resumo() {
+      const E = D.estado;
+      if (!E) return { ok: false, versao: VERSAO, status: $('#hud-hunt') ? 'esperando os dados do jogo…' : 'sem login: entre nesta conta (🔍 abrir conta)' };
+      let lista = null;
+      try {
+        lista = ranking();
+      } catch {}
+      const rt = ritmoAtual(lista);
+      const pk = (E.pokemons || []).find((p) => p.id === E.activeId);
+      const pr = principalPk();
+      const { cura, revive } = contarCura(E);
+      const melhor = lista?.[0];
+      return {
+        ok: true,
+        versao: VERSAO,
+        nick: E.nick || null,
+        nivel: Number(E.level) || 0,
+        xp: Number(E.xp) || 0,
+        xpProximo: Number(E.xpProximo) || 0,
+        ouro: Number(E.gold) || 0,
+        hunt: E.noCentro ? null : huntAtual() || E.huntSlug || null,
+        noCentro: !!E.noCentro,
+        centroMotivo: E.centroMotivo || null,
+        ativo: pk ? { nome: pk.especie || pk.nome || '#' + pk.id, nivel: Number(pk.level) || 0, hp: Number(pk.hp) || 0, maxHp: Number(pk.maxHp) || 0 } : null,
+        principal: pr ? nomeNv(pr) : null,
+        ativoEhPrincipal: !ativoNaoPrincipal(),
+        xph: rt.xph || 0,
+        ouroh: rt.ouroh || 0,
+        medido: !!rt.xpMedido,
+        melhor: melhor ? { nome: melhor.nome, xph: melhor.xph || 0, ouroh: melhor.ouroh || 0 } : null,
+        status: statusEl?.textContent || '',
+        alerta: alertaParado(),
+        pausado: !!CONFIG.pausado,
+        criterio: CONFIG.criterio,
+        autoCompra: !!CONFIG.autoCompra,
+        cura,
+        revive,
+        ultra: ultraLigado(),
+        lives: (() => {
+          // vinculação, bônus ativos (instante em que acabam) e quem está ao vivo, por site
+          const o = oficiaisLives();
+          const site = (k, lista) => {
+            const t = E[k];
+            if (!t || typeof t !== 'object') return null;
+            return {
+              vinculado: !!t.vinculado,
+              login: t.login || null,
+              pct: Number(t.pct) || 0,
+              bonus: Object.fromEntries(Object.entries(t.bonus || {}).map(([b, ms]) => [b, Number(ms) || 0])),
+              aoVivo: (lista || []).filter((x) => x.aoVivo && x.ativo).sort((a, b) => b.espectadores - a.espectadores).map((x) => ({ canal: x.canal, nome: x.nome, espectadores: x.espectadores, url: x.url })),
+            };
+          };
+          return { twitch: site('twitch', o.twitch), kick: site('kick', o.kick) };
+        })(),
+        log: LOG.slice(-40),
+      };
+    }
+    // Ações que o 📋 Painel do Deck pede (as mesmas dos botões da barra).
+    function acao(nome, v) {
+      if (nome === 'pausar') {
+        CONFIG.pausado = !!v;
+        salvarPref('pausado', CONFIG.pausado);
+        log(CONFIG.pausado ? 'pausado (pelo Deck)' : 'retomado (pelo Deck)');
+        atualizarBarra(CONFIG.pausado ? 'pausado' : 'ativo');
+        if (!CONFIG.pausado) checar('retomado');
+      } else if (nome === 'foco') mudarFoco(v === 'ouro' ? 'ouro' : 'xp');
+      else if (nome === 'autoCompra') {
+        CONFIG.autoCompra = !!v;
+        salvarPref('autoCompra', CONFIG.autoCompra);
+        log(`auto compra ${CONFIG.autoCompra ? 'ligada' : 'desligada'} (pelo Deck)`);
+        desenharCompras();
+        if (CONFIG.autoCompra) verificarCompras();
+      } else if (nome === 'checar') checar('pedido pelo Deck');
+      else if (nome === 'barra') {
+        salvarPref('barraDeck', !!v);
+        const r = raizEl();
+        if (r) {
+          if (v) delete r.dataset.oculta;
+          else r.dataset.oculta = '1';
+        }
+      } else if (nome === 'abrir') {
+        acao('barra', true);
+        alternarStats(true);
+      }
+      return resumo();
+    }
+    // No Deck: manda o resumo para o app a cada 5 s (a página só pode chamar este comando).
+    if (window.__AUTOHUNT_DECK) {
+      setInterval(() => {
+        const inv = window.__TAURI_INTERNALS__?.invoke;
+        if (typeof inv !== 'function') return;
+        let dados;
+        try {
+          dados = resumo();
+        } catch (e) {
+          dados = { ok: false, versao: VERSAO, status: 'erro no resumo: ' + (e?.message || e) };
+        }
+        inv('relatorio', { dados }).catch(() => {});
+      }, 5000);
+    }
+
     window.__autoHunt = true;
     window.AutoHunt = {
+      resumo,
+      acao,
       CONFIG,
       checar: () => checar('manual'),
       ranking: () => ranking(),

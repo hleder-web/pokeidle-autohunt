@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-trocar-live"
+description = "Enables the trocar_live command without any pre-configured scope."
+commands.allow = ["trocar_live"]
+
+[[permission]]
+identifier = "deny-trocar-live"
+description = "Denies the trocar_live command without any pre-configured scope."
+commands.deny = ["trocar_live"]

@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -25,6 +26,7 @@ use uuid::Uuid;
 const GAME_URL: &str = "https://pokeidle.io/app";
 const BAR: f64 = 42.0;
 const MAX_CONTAS: usize = 4;
+const MAX_LIVES: usize = 4;
 /// Página escondida ou coberta não desacelera, e vídeo toca sem clique (os mesmos do PokeIdle Deck).
 /// Todas as páginas de uma mesma pasta de dados precisam dos mesmos argumentos.
 const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
@@ -67,6 +69,10 @@ impl Default for Config {
 struct Deck {
     config: Mutex<Config>,
     pasta: PathBuf,
+    /// O último resumo que cada conta mandou (AutoHunt.resumo()), para o 📋 Painel.
+    relatorios: Mutex<HashMap<Uuid, serde_json::Value>>,
+    /// Lives abertas (rótulos das webviews), na ordem da coluna da direita.
+    lives: Mutex<Vec<String>>,
 }
 
 impl Deck {
@@ -97,23 +103,29 @@ fn script_autohunt() -> String {
     // <html> nascer, o que ainda é antes dos scripts do jogo.
     format!(
         "if (location.hostname === 'pokeidle.io' && location.pathname.startsWith('/app') && window.top === window) {{\n\
-         const __ahRodar = () => {{ window.__AUTOHUNT_EXTENSAO = true;\n{AUTOHUNT_JS}\n}};\n\
+         const __ahRodar = () => {{ window.__AUTOHUNT_EXTENSAO = true; window.__AUTOHUNT_DECK = true;\n{AUTOHUNT_JS}\n}};\n\
          if (document.documentElement) __ahRodar();\n\
          else {{ const o = new MutationObserver(() => {{ if (document.documentElement) {{ o.disconnect(); __ahRodar(); }} }}); o.observe(document, {{ childList: true }}); }}\n\
          }}"
     )
 }
 
+/// Argumentos do navegador de uma conta. Tudo o que usa a pasta da conta (o jogo e as janelas de live)
+/// precisa dos mesmos argumentos, senão o WebView2 recusa.
+fn args_conta(deck: &Deck, id: &Uuid) -> String {
+    // Com AUTOHUNT_DEBUG_PORT=9300, a 1ª conta abre o DevTools remoto na 9301, a 2ª na 9302…
+    let indice = deck.ler().contas.iter().position(|a| &a.id == id).unwrap_or(0);
+    match std::env::var("AUTOHUNT_DEBUG_PORT").ok().and_then(|p| p.parse::<u16>().ok()) {
+        Some(base) => format!("{BROWSER_ARGS} --remote-debugging-port={}", base + 1 + indice as u16),
+        None => BROWSER_ARGS.to_owned(),
+    }
+}
+
 fn criar_conta(app: &AppHandle, conta: &Conta) -> tauri::Result<Webview> {
     let deck = app.state::<Deck>();
     let janela = app.get_window("main").expect("janela principal");
     let id = conta.id;
-    // Com AUTOHUNT_DEBUG_PORT=9300, a 1ª conta abre o DevTools remoto na 9301, a 2ª na 9302…
-    let indice = deck.ler().contas.iter().position(|a| a.id == id).unwrap_or(0);
-    let args = match std::env::var("AUTOHUNT_DEBUG_PORT").ok().and_then(|p| p.parse::<u16>().ok()) {
-        Some(base) => format!("{BROWSER_ARGS} --remote-debugging-port={}", base + 1 + indice as u16),
-        None => BROWSER_ARGS.to_owned(),
-    };
+    let args = args_conta(&deck, &id);
     let mut b = WebviewBuilder::new(rotulo(&id), WebviewUrl::External(GAME_URL.parse().unwrap()))
         .data_directory(deck.pasta_conta(&id))
         .additional_browser_args(&args)
@@ -171,14 +183,39 @@ fn arrumar(app: &AppHandle) {
     let Some(janela) = app.get_window("main") else { return };
     let escala = janela.scale_factor().unwrap_or(1.0);
     let tam = janela.inner_size().map(|s| s.to_logical::<f64>(escala)).unwrap_or(LogicalSize::new(1280.0, 820.0));
+    let c = app.state::<Deck>().ler();
+    let painel = c.layout == "painel";
+    // Coluna das lives à direita, abaixo da barra: sempre à vista quando há live aberta.
+    let lives = app.state::<Deck>().lives.lock().unwrap().clone();
+    let alto = (tam.height - BAR).max(50.0);
+    let coluna = if lives.is_empty() { 0.0 } else { (tam.width * 0.3).clamp(280.0, 480.0) };
+    let cada = alto / lives.len().max(1) as f64;
+    for (i, l) in lives.iter().enumerate() {
+        if let Some(wv) = app.get_webview(l) {
+            let _ = wv.set_position(LogicalPosition::new(tam.width - coluna, BAR + i as f64 * cada));
+            let _ = wv.set_size(LogicalSize::new(coluna, cada));
+            // a página da live enxerga o dobro da largura: a Twitch/Kick mostram o vídeo, não só o chat
+            let _ = wv.set_zoom(0.5);
+        }
+    }
+    let largura = (tam.width - coluna).max(200.0);
     if let Some(ui) = app.get_webview("ui") {
         let _ = ui.set_position(LogicalPosition::new(0.0, 0.0));
-        let _ = ui.set_size(LogicalSize::new(tam.width, BAR));
+        // no 📋 Painel a barra ocupa a janela (menos a coluna das lives) e as contas ficam escondidas (seguem
+        // rodando); fora dele, só a faixa de cima, na largura toda
+        if painel {
+            let _ = ui.set_size(LogicalSize::new(largura, tam.height));
+        } else {
+            let _ = ui.set_size(LogicalSize::new(tam.width, BAR));
+        }
     }
-    let c = app.state::<Deck>().ler();
+    // a barra se redesenha sempre que a lista ou o layout mudam
+    let _ = app.emit_to("ui", "estado", &c);
     let foco = c.foco.filter(|f| c.contas.iter().any(|a| &a.id == f)).or(c.contas.first().map(|a| a.id));
-    let vistas: Vec<Uuid> = if c.layout == "uma" { foco.into_iter().collect() } else { c.contas.iter().map(|a| a.id).collect() };
-    let rets = grade(vistas.len(), 0.0, BAR, tam.width, (tam.height - BAR).max(50.0));
+    let vistas: Vec<Uuid> = if painel {
+        vec![]
+    } else if c.layout == "uma" { foco.into_iter().collect() } else { c.contas.iter().map(|a| a.id).collect() };
+    let rets = grade(vistas.len(), 0.0, BAR, largura, alto);
     for conta in &c.contas {
         let Some(wv) = app.get_webview(&rotulo(&conta.id)) else { continue };
         match vistas.iter().position(|v| v == &conta.id) {
@@ -202,8 +239,10 @@ fn estado(deck: tauri::State<Deck>) -> Config {
     deck.ler()
 }
 
+// async: roda fora da thread principal. Criar uma webview num comando síncrono (que roda na thread
+// principal) trava no Windows: a criação espera justamente a thread principal.
 #[tauri::command]
-fn adicionar(app: AppHandle, nome: Option<String>) -> Result<Config, String> {
+async fn adicionar(app: AppHandle, nome: Option<String>) -> Result<Config, String> {
     let deck = app.state::<Deck>();
     let n = deck.ler().contas.len();
     if n >= MAX_CONTAS {
@@ -260,7 +299,12 @@ fn focar(app: AppHandle, id: Uuid) -> Config {
 
 #[tauri::command]
 fn mudar_layout(app: AppHandle, layout: String) -> Config {
-    let c = app.state::<Deck>().mudar(|c| c.layout = if layout == "uma" { "uma".into() } else { "grade".into() });
+    let c = app.state::<Deck>().mudar(|c| {
+        c.layout = match layout.as_str() {
+            "uma" | "painel" => layout.clone(),
+            _ => "grade".into(),
+        }
+    });
     arrumar(&app);
     c
 }
@@ -278,6 +322,100 @@ fn mover(app: AppHandle, id: Uuid, para: usize) -> Config {
     c
 }
 
+/// Chamado pela página de cada conta (o único comando que ela pode chamar): guarda o resumo e avisa a barra.
+#[tauri::command]
+fn relatorio(app: AppHandle, webview: Webview, dados: serde_json::Value) {
+    let Some(id) = webview.label().strip_prefix("acc-").and_then(|s| Uuid::parse_str(s).ok()) else { return };
+    app.state::<Deck>().relatorios.lock().unwrap().insert(id, dados.clone());
+    let _ = app.emit_to("ui", "relatorio", serde_json::json!({ "id": id, "dados": dados }));
+}
+
+#[tauri::command]
+fn relatorios(deck: tauri::State<Deck>) -> HashMap<Uuid, serde_json::Value> {
+    deck.relatorios.lock().unwrap().clone()
+}
+
+/// Pede ao AutoHunt de uma conta uma ação (pausar, foco, autoCompra, checar, barra, abrir).
+#[tauri::command]
+fn acao_conta(app: AppHandle, id: Uuid, nome: String, valor: serde_json::Value) -> Result<(), String> {
+    const ACOES: [&str; 6] = ["pausar", "foco", "autoCompra", "checar", "barra", "abrir"];
+    if !ACOES.contains(&nome.as_str()) {
+        return Err(format!("ação desconhecida: {nome}"));
+    }
+    let wv = app.get_webview(&rotulo(&id)).ok_or("conta não encontrada")?;
+    let js = format!(
+        "window.AutoHunt && window.AutoHunt.acao({}, {})",
+        serde_json::to_string(&nome).unwrap(),
+        serde_json::to_string(&valor).unwrap()
+    );
+    wv.eval(js).map_err(|e| e.to_string())
+}
+
+/// Abre uma live numa janela comum, visível, no navegador da conta (o mesmo login da Twitch/Kick dela).
+/// Você assiste como qualquer pessoa; nada é escondido nem automatizado. Só aceita twitch.tv e kick.com.
+fn url_live(url: &str) -> Result<tauri::Url, String> {
+    let destino: tauri::Url = url.parse().map_err(|_| "endereço inválido".to_string())?;
+    let host = destino.host_str().unwrap_or("");
+    if destino.scheme() != "https" || !matches!(host, "www.twitch.tv" | "twitch.tv" | "kick.com" | "www.kick.com") {
+        return Err("só abro lives da Twitch ou da Kick".into());
+    }
+    Ok(destino)
+}
+
+/// Abre a live dentro da janela do Deck, na coluna da direita (sempre à vista, em qualquer layout), com
+/// o navegador da conta (o mesmo login da Twitch/Kick dela). Devolve o rótulo, para o 📋 Painel trocar o
+/// canal se a live sair do ar.
+#[tauri::command]
+async fn assistir(app: AppHandle, id: Uuid, url: String) -> Result<String, String> {
+    let destino = url_live(&url)?;
+    let deck = app.state::<Deck>();
+    if !deck.ler().contas.iter().any(|a| a.id == id) {
+        return Err("conta não encontrada".into());
+    }
+    if deck.lives.lock().unwrap().len() >= MAX_LIVES {
+        return Err(format!("No máximo {MAX_LIVES} lives ao mesmo tempo: feche uma (✕) para abrir outra."));
+    }
+    let label = format!("live-{}-{}", id.simple(), POPUPS.fetch_add(1, Ordering::Relaxed));
+    let janela = app.get_window("main").ok_or("janela principal")?;
+    janela
+        .add_child(
+            WebviewBuilder::new(&label, WebviewUrl::External(destino))
+                .data_directory(deck.pasta_conta(&id))
+                .additional_browser_args(&args_conta(&deck, &id)),
+            LogicalPosition::new(0.0, BAR),
+            LogicalSize::new(10.0, 10.0),
+        )
+        .map_err(|e| e.to_string())?;
+    deck.lives.lock().unwrap().push(label.clone());
+    arrumar(&app);
+    Ok(label)
+}
+
+/// Troca o canal de uma live aberta (a live saiu do ar: vai para outra no ar).
+#[tauri::command]
+fn trocar_live(app: AppHandle, label: String, url: String) -> Result<(), String> {
+    if !label.starts_with("live-") {
+        return Err("live desconhecida".into());
+    }
+    let destino = url_live(&url)?;
+    let wv = app.get_webview(&label).ok_or("a live foi fechada")?;
+    wv.navigate(destino).map_err(|e| e.to_string())
+}
+
+/// Fecha uma live aberta.
+#[tauri::command]
+fn fechar_live(app: AppHandle, label: String) -> Result<(), String> {
+    if !label.starts_with("live-") {
+        return Err("live desconhecida".into());
+    }
+    app.state::<Deck>().lives.lock().unwrap().retain(|l| l != &label);
+    if let Some(wv) = app.get_webview(&label) {
+        let _ = wv.close();
+    }
+    arrumar(&app);
+    Ok(())
+}
+
 #[tauri::command]
 fn recarregar(app: AppHandle, id: Uuid) {
     if let Some(wv) = app.get_webview(&rotulo(&id)) {
@@ -287,7 +425,7 @@ fn recarregar(app: AppHandle, id: Uuid) {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![estado, adicionar, renomear, remover, focar, mudar_layout, mover, recarregar])
+        .invoke_handler(tauri::generate_handler![estado, adicionar, renomear, remover, focar, mudar_layout, mover, recarregar, relatorio, relatorios, acao_conta, assistir, trocar_live, fechar_live])
         .setup(|app| {
             let pasta = app.path().app_data_dir()?;
             let mut config: Config = std::fs::read_to_string(pasta.join("deck.json"))
@@ -301,7 +439,7 @@ fn main() {
             if config.contas.is_empty() {
                 config.contas.push(Conta { id: Uuid::new_v4(), nome: "Conta 1".into(), autohunt: true });
             }
-            app.manage(Deck { config: Mutex::new(config), pasta });
+            app.manage(Deck { config: Mutex::new(config), pasta, relatorios: Mutex::new(HashMap::new()), lives: Mutex::new(vec![]) });
             app.state::<Deck>().mudar(|_| {});
 
             let janela = WindowBuilder::new(app, "main")
@@ -309,8 +447,12 @@ fn main() {
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(640.0, 420.0)
                 .build()?;
+            let mut barra = WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()));
+            if let Ok(base) = std::env::var("AUTOHUNT_DEBUG_PORT") {
+                barra = barra.additional_browser_args(&format!("--remote-debugging-port={base}"));
+            }
             janela.add_child(
-                WebviewBuilder::new("ui", WebviewUrl::App("index.html".into())),
+                barra,
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1280.0, BAR),
             )?;
