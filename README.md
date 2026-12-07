@@ -88,6 +88,8 @@ Todas as abas ficam no painel 📊 **Onde caçar?** (botão 📊 da barra do Aut
 - **Manual (Opera, Chrome, Edge, Brave):** baixe o `.zip` na página de
   [Releases](../../releases/latest) e siga o [COMO-INSTALAR.md](COMO-INSTALAR.md).
 - **Tampermonkey:** use o [`pokeidle-auto-hunt.user.js`](pokeidle-auto-hunt.user.js).
+- **AutoHunt Deck (app para Windows, até 4 contas numa janela):** baixe o `AutoHunt Deck_…_x64-setup.exe` em
+  [Releases](../../releases/latest). Veja o [app/README.md](app/README.md).
 
 ## Estrutura
 

@@ -334,3 +334,34 @@ invoke('relatorios').then((m) => {
   desenharPainel();
 });
 setInterval(desenharPainel, 5000);
+
+// ───────────── Atualização ─────────────
+// Ao abrir e a cada 6 h: se a última release do GitHub tem versão nova do Deck, mostra o aviso na barra.
+async function verificarAtualizacao() {
+  let nova = null;
+  try {
+    nova = await invoke('verificar_atualizacao');
+  } catch {
+    return; // sem internet ou GitHub fora: tenta de novo na próxima
+  }
+  const caixa = $('#atualizacao');
+  caixa.hidden = !nova;
+  if (!nova) return;
+  $('#atualizacao-txt').textContent = `Nova versão ${nova.versao} (você tem ${nova.atual})`;
+  caixa.title = nova.pagina;
+}
+$('#atualizar').addEventListener('click', async () => {
+  const b = $('#atualizar');
+  if (!confirm('Baixar e abrir o instalador da versão nova? O Deck fecha para atualizar; os logins das contas continuam salvos.')) return;
+  b.disabled = true;
+  b.textContent = '⏳ baixando…';
+  try {
+    await invoke('atualizar');
+  } catch (e) {
+    alert(String(e));
+    b.disabled = false;
+    b.textContent = '⬆ Atualizar';
+  }
+});
+verificarAtualizacao();
+setInterval(verificarAtualizacao, 6 * 3600 * 1000);

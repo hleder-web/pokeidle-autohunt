@@ -19,6 +19,13 @@ Até 4 contas do PokeIdle numa janela só, cada uma com o próprio login e com o
 - A página do jogo continua rodando com a conta escondida ou a janela coberta.
 - O AutoHunt é o mesmo `pokeidle-auto-hunt.user.js` da raiz, embutido na compilação.
 
+## Instalar
+
+Baixe o `AutoHunt Deck_…_x64-setup.exe` na página de [Releases](../../../releases/latest) e execute. Ele instala
+só para o seu usuário (sem pedir administrador) e cria o atalho no menu Iniciar. Como o instalador não é
+assinado, o Windows pode mostrar "O Windows protegeu o computador": clique em **Mais informações → Executar assim
+mesmo**. Precisa do WebView2, que já vem no Windows 10 e 11 atualizados (o instalador baixa se faltar).
+
 ## Compilar e rodar
 
 Precisa do Rust (rustup) e do Visual Studio Build Tools com C++. Não precisa de Node.

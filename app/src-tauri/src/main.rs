@@ -423,9 +423,91 @@ fn recarregar(app: AppHandle, id: Uuid) {
     }
 }
 
+// ───────────── Atualização ─────────────
+// A versão do Deck é a mesma do AutoHunt embutido; cada release do GitHub (tag vX.Y.Z) pode trazer o
+// instalador do Deck (`..._x64-setup.exe`). Só baixa desse repositório, e só o instalador.
+const RELEASE_API: &str = "https://api.github.com/repos/hleder-web/pokeidle-autohunt/releases/latest";
+const DOWNLOAD_PREFIXO: &str = "https://github.com/hleder-web/pokeidle-autohunt/releases/download/";
+
+#[derive(Serialize, Clone)]
+struct Atualizacao {
+    atual: String,
+    versao: String,
+    url: String,
+    pagina: String,
+}
+
+fn partes_versao(v: &str) -> Vec<u32> {
+    v.trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+fn ultima_release() -> Result<Option<Atualizacao>, String> {
+    let r: serde_json::Value = ureq::get(RELEASE_API)
+        .set("User-Agent", "AutoHunt-Deck")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|e| format!("não consegui consultar o GitHub: {e}"))?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    // Só na compilação de teste: AUTOHUNT_FINGIR_VERSAO=1.0.0 para ver o aviso de atualização.
+    let atual = std::env::var("AUTOHUNT_FINGIR_VERSAO")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let versao = r["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+    if versao.is_empty() || partes_versao(&versao) <= partes_versao(&atual) {
+        return Ok(None);
+    }
+    let url = r["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["browser_download_url"].as_str())
+        .find(|u| u.starts_with(DOWNLOAD_PREFIXO) && u.ends_with("_x64-setup.exe"));
+    Ok(url.map(|u| Atualizacao {
+        atual,
+        versao,
+        url: u.to_string(),
+        pagina: r["html_url"].as_str().unwrap_or("").to_string(),
+    }))
+}
+
+/// Há versão nova do Deck no GitHub (com instalador)? Responde null se não houver.
+#[tauri::command]
+async fn verificar_atualizacao() -> Result<Option<Atualizacao>, String> {
+    tauri::async_runtime::spawn_blocking(ultima_release).await.map_err(|e| e.to_string())?
+}
+
+/// Baixa o instalador da última release, abre o instalador e fecha o Deck (para liberar os arquivos).
+#[tauri::command]
+async fn atualizar(app: AppHandle) -> Result<(), String> {
+    let caminho = tauri::async_runtime::spawn_blocking(|| -> Result<PathBuf, String> {
+        let nova = ultima_release()?.ok_or("já está na versão mais nova")?;
+        let resp = ureq::get(&nova.url)
+            .set("User-Agent", "AutoHunt-Deck")
+            .timeout(std::time::Duration::from_secs(300))
+            .call()
+            .map_err(|e| format!("não consegui baixar o instalador: {e}"))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() < 1_000_000 || !bytes.starts_with(b"MZ") {
+            return Err("o arquivo baixado não parece um instalador".into());
+        }
+        let caminho = std::env::temp_dir().join(format!("AutoHunt-Deck-{}-setup.exe", nova.versao));
+        std::fs::write(&caminho, bytes).map_err(|e| e.to_string())?;
+        Ok(caminho)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    std::process::Command::new(&caminho).spawn().map_err(|e| format!("não consegui abrir o instalador: {e}"))?;
+    app.exit(0);
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![estado, adicionar, renomear, remover, focar, mudar_layout, mover, recarregar, relatorio, relatorios, acao_conta, assistir, trocar_live, fechar_live])
+        .invoke_handler(tauri::generate_handler![estado, adicionar, renomear, remover, focar, mudar_layout, mover, recarregar, relatorio, relatorios, acao_conta, assistir, trocar_live, fechar_live, verificar_atualizacao, atualizar])
         .setup(|app| {
             let pasta = app.path().app_data_dir()?;
             let mut config: Config = std::fs::read_to_string(pasta.join("deck.json"))
