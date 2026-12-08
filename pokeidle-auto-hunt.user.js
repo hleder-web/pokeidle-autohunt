@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.19.1
+// @version      2.19.2
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.19.1';
+    const VERSAO = '2.19.2';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -2614,7 +2614,9 @@
     let comprando = false;
     async function verificarCompras(forcar = false) {
       if ((!CONFIG.autoCompra && !forcar) || comprando || rodando) return;
-      if (!forcar && !podeAgir()) return;
+      // "sem poção nem revive" bloqueia a troca de hunt, não a compra: é a compra que destrava a conta
+      const bloqueio = motivoBloqueio();
+      if (!forcar && bloqueio && bloqueio !== 'sem poção nem revive') return;
       if (!D.welcome || !D.estado) return;
       await itensNpc();
       if (CONFIG.pocaoCB) ajustarFilaPocao(avaliarPocoes());
