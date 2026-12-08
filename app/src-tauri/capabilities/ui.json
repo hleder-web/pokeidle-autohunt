@@ -7,6 +7,6 @@
     "core:default",
     "allow-estado", "allow-adicionar", "allow-renomear", "allow-remover", "allow-focar", "allow-mudar-layout",
     "allow-mover", "allow-recarregar", "allow-relatorios", "allow-acao-conta", "allow-assistir", "allow-trocar-live", "allow-fechar-live",
-    "allow-verificar-atualizacao", "allow-atualizar"
+    "allow-verificar-atualizacao", "allow-atualizar", "allow-barra-cheia"
   ]
 }

@@ -41,3 +41,12 @@ button.on { background: #a855f7; color: #fff; }
 .atualizacao[hidden] { display: none; }
 .atualizacao button { background: #d4a72c; color: #1b1606; border-color: #d4a72c; font-weight: 600; }
 .atualizacao button:disabled { opacity: .6; cursor: wait; }
+
+/* Caixa de diálogo do Deck (no lugar do alert/confirm/prompt, que saem cortados na faixa da barra) */
+.dlg-fundo { position: fixed; inset: 0; z-index: 1000; background: rgba(10, 6, 16, .72); display: flex; align-items: center; justify-content: center; }
+.dlg { background: #1e1428; border: 1px solid #a855f7; border-radius: 10px; padding: 18px 20px; width: min(440px, 90vw); box-shadow: 0 10px 40px rgba(0, 0, 0, .6); color: #e9d5ff; font-size: 14px; }
+.dlg p { margin: 0 0 14px; line-height: 1.45; white-space: pre-wrap; }
+.dlg input { width: 100%; box-sizing: border-box; margin-bottom: 14px; padding: 7px 9px; border-radius: 6px; border: 1px solid #6b4a8a; background: #120c18; color: #fff; font-size: 14px; }
+.dlg-bts { display: flex; justify-content: flex-end; gap: 8px; }
+.dlg-bts button { height: auto; padding: 7px 14px; }
+.dlg-bts .dlg-ok { background: #a855f7; color: #fff; border-color: #a855f7; }

@@ -1,6 +1,6 @@
 [package]
 name = "autohunt-deck"
-version = "2.19.2"
+version = "2.19.3"
 description = "Várias contas do PokeIdle numa janela, com o AutoHunt em cada uma"
 edition = "2021"
 

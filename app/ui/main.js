@@ -27,12 +27,50 @@ function desenhar() {
   if (typeof desenharPainel === 'function') desenharPainel();
 }
 
+// Caixa de diálogo do Deck. Fora do 📋 Painel a barra é uma faixa de 42 px e o alert/confirm/prompt do
+// navegador sai cortado nela: enquanto a caixa está aberta, a barra ocupa a janela (barra_cheia).
+let dialogoAberto = Promise.resolve();
+function dialogo({ texto, entrada = null, ok = 'OK', cancelar = null }) {
+  const vez = dialogoAberto.then(
+    () =>
+      new Promise(async (fim) => {
+        await invoke('barra_cheia', { aberta: true }).catch(() => {});
+        const fundo = document.createElement('div');
+        fundo.className = 'dlg-fundo';
+        fundo.innerHTML = `<form class="dlg"><p></p>${entrada !== null ? '<input>' : ''}
+          <div class="dlg-bts">${cancelar ? `<button type="button" data-c>${esc(cancelar)}</button>` : ''}<button type="submit" class="dlg-ok">${esc(ok)}</button></div></form>`;
+        fundo.querySelector('p').textContent = texto;
+        const campo = fundo.querySelector('input');
+        if (campo) campo.value = entrada;
+        document.body.appendChild(fundo);
+        (campo || fundo.querySelector('.dlg-ok')).focus();
+        campo?.select();
+        const fechar = async (valor) => {
+          fundo.remove();
+          await invoke('barra_cheia', { aberta: false }).catch(() => {});
+          fim(valor);
+        };
+        fundo.querySelector('form').addEventListener('submit', (e) => {
+          e.preventDefault();
+          fechar(campo ? campo.value : true);
+        });
+        fundo.querySelector('[data-c]')?.addEventListener('click', () => fechar(campo ? null : false));
+        fundo.addEventListener('keydown', (e) => e.key === 'Escape' && fechar(cancelar ? (campo ? null : false) : true));
+      })
+  );
+  dialogoAberto = vez.catch(() => {});
+  return vez;
+}
+const avisar = (texto) => dialogo({ texto });
+const perguntar = (texto, ok = 'Sim') => dialogo({ texto, ok, cancelar: 'Cancelar' });
+const pedirTexto = (texto, valor = '') => dialogo({ texto, entrada: valor, ok: 'Salvar', cancelar: 'Cancelar' });
+
 async function rodar(cmd, args) {
   try {
     const r = await invoke(cmd, args);
     if (r && r.contas) cfg = r;
   } catch (e) {
-    alert(String(e));
+    await avisar(String(e));
   }
   desenhar();
 }
@@ -41,20 +79,20 @@ $('#contas').addEventListener('click', (e) => {
   const b = e.target.closest('[data-id]');
   if (b) rodar('focar', { id: b.dataset.id });
 });
-$('#acoes').addEventListener('click', (e) => {
+$('#acoes').addEventListener('click', async (e) => {
   const acao = e.target.closest('[data-acao]')?.dataset.acao;
   const id = focoAtual();
   if (!acao || !id) return;
   const i = cfg.contas.findIndex((c) => c.id === id);
   const conta = cfg.contas[i];
   if (acao === 'renomear') {
-    const nome = prompt('Nome da conta:', conta?.nome || '');
+    const nome = await pedirTexto('Nome da conta:', conta?.nome || '');
     if (nome) rodar('renomear', { id, nome });
   } else if (acao === 'recarregar') rodar('recarregar', { id });
   else if (acao === 'esq') rodar('mover', { id, para: Math.max(0, i - 1) });
   else if (acao === 'dir') rodar('mover', { id, para: i + 1 });
   else if (acao === 'remover') {
-    if (confirm(`Remover "${conta?.nome}"? O login desta conta no deck é apagado (a conta do jogo não é afetada).`)) rodar('remover', { id });
+    if (await perguntar(`Remover "${conta?.nome}"? O login desta conta no deck é apagado (a conta do jogo não é afetada).`, 'Remover')) rodar('remover', { id });
   }
 });
 $('#nova').addEventListener('click', () => rodar('adicionar', {}));
@@ -273,7 +311,7 @@ $('#painel').addEventListener('click', async (e) => {
     // data-v é true/false/null ou um texto ("xp", "ouro"), que não é JSON.
     let v = b.dataset.v;
     try { v = JSON.parse(v); } catch { /* fica o texto */ }
-    await invoke('acao_conta', { id: b.dataset.id, nome: b.dataset.a, valor: v }).catch((x) => alert(String(x)));
+    await invoke('acao_conta', { id: b.dataset.id, nome: b.dataset.a, valor: v }).catch((x) => avisar(String(x)));
   } else if (b.dataset.todas) {
     for (const c of cfg.contas) await invoke('acao_conta', { id: c.id, nome: 'pausar', valor: b.dataset.todas === 'true' }).catch(() => {});
   } else if (b.dataset.ver) {
@@ -292,7 +330,7 @@ $('#painel').addEventListener('click', async (e) => {
     const x = (livesNoAr(site) || []).find((l) => l.url === url);
     // já aberta nesta conta: não abre outra igual
     if ([...assistindo.values()].some((w) => w.id === id && w.url === url)) {
-      alert('Esta live já está aberta nesta conta (na coluna da direita).');
+      await avisar('Esta live já está aberta nesta conta (na coluna da direita).');
       return;
     }
     try {
@@ -300,7 +338,7 @@ $('#painel').addEventListener('click', async (e) => {
       const info = { canal: x?.canal || url.split('/').pop(), nome: x?.nome || url.split('/').pop(), url };
       assistindo.set(label, { id, conta: cfg.contas.find((c) => c.id === id)?.nome || '', site, ...info, original: { ...info } });
     } catch (e) {
-      alert(String(e));
+      await avisar(String(e));
     }
   } else if (b.dataset.fecharLive) {
     await invoke('fechar_live', { label: b.dataset.fecharLive }).catch(() => {});
@@ -352,13 +390,13 @@ async function verificarAtualizacao() {
 }
 $('#atualizar').addEventListener('click', async () => {
   const b = $('#atualizar');
-  if (!confirm('Baixar e abrir o instalador da versão nova? O Deck fecha para atualizar; os logins das contas continuam salvos.')) return;
+  if (!(await perguntar('Baixar e abrir o instalador da versão nova? O Deck fecha para atualizar; os logins das contas continuam salvos.', 'Atualizar'))) return;
   b.disabled = true;
   b.textContent = '⏳ baixando…';
   try {
     await invoke('atualizar');
   } catch (e) {
-    alert(String(e));
+    await avisar(String(e));
     b.disabled = false;
     b.textContent = '⬆ Atualizar';
   }

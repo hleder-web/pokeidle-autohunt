@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Mutex,
     },
 };
@@ -36,6 +36,8 @@ const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreen
 const AUTOHUNT_JS: &str = include_str!("../../../pokeidle-auto-hunt.user.js");
 
 static POPUPS: AtomicU32 = AtomicU32::new(0);
+/// Caixa de diálogo da barra aberta: a barra ocupa a janela, como no 📋 Painel.
+static DIALOGO: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Conta {
@@ -184,7 +186,7 @@ fn arrumar(app: &AppHandle) {
     let escala = janela.scale_factor().unwrap_or(1.0);
     let tam = janela.inner_size().map(|s| s.to_logical::<f64>(escala)).unwrap_or(LogicalSize::new(1280.0, 820.0));
     let c = app.state::<Deck>().ler();
-    let painel = c.layout == "painel";
+    let painel = c.layout == "painel" || DIALOGO.load(Ordering::Relaxed);
     // Coluna das lives à direita, abaixo da barra: sempre à vista quando há live aberta.
     let lives = app.state::<Deck>().lives.lock().unwrap().clone();
     let alto = (tam.height - BAR).max(50.0);
@@ -237,6 +239,13 @@ fn arrumar(app: &AppHandle) {
 #[tauri::command]
 fn estado(deck: tauri::State<Deck>) -> Config {
     deck.ler()
+}
+
+/// A caixa de diálogo da barra abriu ou fechou: aberta, a barra ocupa a janela (as contas seguem rodando).
+#[tauri::command]
+fn barra_cheia(app: AppHandle, aberta: bool) {
+    DIALOGO.store(aberta, Ordering::Relaxed);
+    arrumar(&app);
 }
 
 // async: roda fora da thread principal. Criar uma webview num comando síncrono (que roda na thread
@@ -507,7 +516,7 @@ async fn atualizar(app: AppHandle) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![estado, adicionar, renomear, remover, focar, mudar_layout, mover, recarregar, relatorio, relatorios, acao_conta, assistir, trocar_live, fechar_live, verificar_atualizacao, atualizar])
+        .invoke_handler(tauri::generate_handler![estado, adicionar, renomear, remover, focar, mudar_layout, mover, recarregar, relatorio, relatorios, acao_conta, assistir, trocar_live, fechar_live, verificar_atualizacao, atualizar, barra_cheia])
         .setup(|app| {
             let pasta = app.path().app_data_dir()?;
             let mut config: Config = std::fs::read_to_string(pasta.join("deck.json"))
