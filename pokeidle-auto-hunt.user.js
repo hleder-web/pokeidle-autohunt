@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle — Auto Hunt
 // @namespace    pokeidle-autohunt
-// @version      2.19.2
+// @version      2.19.4
 // @description  Calcula a melhor hunt (XP/h, abates/h, risco, ouro/h) com os dados do próprio jogo, troca sozinho e repõe bolas, poções e revives.
 // @match        https://pokeidle.io/app*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     // marca no DOM (visível em qualquer contexto) para nunca rodar duas cópias
     if (window.__autoHunt || document.documentElement.dataset.autohunt) return;
     document.documentElement.dataset.autohunt = '1';
-    const VERSAO = '2.19.2';
+    const VERSAO = '2.19.4';
     // Link de gorjeta do autor (Livepix, Ko-fi, Buy Me a Coffee…). Vazio = não mostra nada.
     // Aparece só como um link discreto no rodapé dos painéis 📊 e 🛒.
     const LINK_APOIO = 'https://nubank.com.br/cobrar/1g18xr/6b10a001-a9f7-4320-8d7c-a9b50bbac777';
@@ -314,6 +314,13 @@
       if (VIG.revive !== undefined && revive === 0 && VIG.revive > 0) log(`⚠ os revives acabaram${CONFIG.autoCompra ? '' : ' — a 🛒 Auto compra está desligada'}`);
       VIG.cura = cura;
       VIG.revive = revive;
+      const emUso = auto.ballIds || [];
+      const bolas = emUso.length ? emUso.reduce((n, id) => n + (Number(E.balls?.[id]) || 0), 0) : undefined;
+      if (bolas === 0 && VIG.bolas !== 0) {
+        const marcada = emUso.some((id) => CONFIG.regrasCompra['b' + id]?.ativo);
+        log(`⚠ sem as bolas em uso no jogo${!CONFIG.autoCompra ? ' — a 🛒 Auto compra está desligada' : marcada ? '' : ' — nenhuma delas está marcada na 🛒 Auto compra'}`);
+      }
+      VIG.bolas = bolas;
     }
     // Pokémon principal: o escolhido no 📊 ou, sem escolha, o de maior nível da equipe.
     function principalPk() {
@@ -2556,7 +2563,8 @@
         // Primeira vez que o item aparece: vem marcado só se você já tem estoque dele
         // (evita, por exemplo, encher 1.000 Golden Potions só porque o chip está ligado).
         // O valor fica gravado — não muda sozinho quando o estoque zerar.
-        if (!('ativo' in (regras[c.chave] || {}))) salvarRegra(c.chave, { ativo: c.usado && c.tem > 0 });
+        // Bola é barata e o chip é escolha sua: vem marcada mesmo com estoque zero (senão nunca era reposta).
+        if (!('ativo' in (regras[c.chave] || {}))) salvarRegra(c.chave, { ativo: c.usado && (c.kind === 'ball' || c.tem > 0) });
       }
       return lista;
     }
